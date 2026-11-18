@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +27,7 @@ import (
 
 	"github.com/Dankular/GameBond.Core/bond"
 	"github.com/Dankular/GameBond.Core/hwmon"
+	"github.com/Dankular/GameBond.Core/iperf"
 	"github.com/Dankular/GameBond.Core/stream"
 	"github.com/Dankular/GameBond.Server/adminportal"
 	"github.com/Dankular/GameBond.Server/backbone"
@@ -92,6 +95,18 @@ func run() (runErr error) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	for _, listener := range c.Iperf {
+		bind, parseErr := netip.ParseAddr(listener.Bind)
+		if parseErr != nil {
+			return fmt.Errorf("parse iperf bind: %w", parseErr)
+		}
+		process, startErr := iperf.StartServer(ctx, iperf.ServerOptions{Executable: listener.Executable, Bind: bind, Port: listener.Port})
+		if startErr != nil {
+			return fmt.Errorf("start %s iperf listener: %w", listener.Kind, startErr)
+		}
+		defer process.Close()
+		fmt.Fprintf(os.Stdout, "{\"status\":\"iperf_ready\",\"kind\":%q,\"bind\":%q,\"port\":%d}\n", listener.Kind, bind.String(), listener.Port)
+	}
 	if c.ExitBackbone != nil {
 		backboneRuntime, err := backbone.Start(ctx, *c.ExitBackbone)
 		if err != nil {
@@ -111,9 +126,9 @@ func run() (runErr error) {
 	if syslogExporter != nil {
 		fmt.Fprintf(os.Stdout, "{\"status\":\"syslog\",\"collector\":%q}\n", syslogCollector)
 	}
-	go controlLoop(ctx, *configPath)
-	var observers []func(map[string]any)
 	var restart atomic.Bool
+	go controlLoop(ctx, *configPath, hex.EncodeToString(session), c.Provisioning, c.L2, func() { restart.Store(true); stop() })
+	var observers []func(map[string]any)
 	// Firewall, DNS filter and intrusion detection. The manager always exists so a section saved from the portal
 	// takes effect at once; with no "security" key everything stays off.
 	sec := security.New(security.Options{GeoDir: "/tmp/gamebond-geo", Tunnel: c.TunName, InspectionDir: "/var/lib/gamebond-inspection"})
@@ -202,13 +217,20 @@ func run() (runErr error) {
 	if os.Getenv("GAMEBOND_STREAM") != "0" {
 		go serveStreamGateway(ctx)
 	}
-	if c.L2 != nil && c.L2.Enabled && c.L2.SegmentSocketPath != "" && c.L2.Bridge == nil {
+	if c.L2 != nil && c.L2.Enabled && (c.L2.SegmentSocketPath != "" || c.L2.SegmentRemoteAddress != "") && c.L2.Bridge == nil {
 		token, tokenErr := loadSegmentToken(c.L2.SegmentTokenFile)
 		if tokenErr != nil {
 			return tokenErr
 		}
-		identity := "session-" + hex.EncodeToString(session)
-		fabric, fabricErr := edge.NewRemoteSegmentFabricContext(ctx, c.L2.SegmentID, c.L2.SegmentSocketPath, identity, token)
+		identity, identityErr := segmentSessionIdentity(c.Provisioning, session)
+		if identityErr != nil {
+			return identityErr
+		}
+		endpoint := c.L2.SegmentSocketPath
+		if c.L2.SegmentRemoteAddress != "" {
+			endpoint = "tcp://" + c.L2.SegmentRemoteAddress
+		}
+		fabric, fabricErr := edge.NewRemoteSegmentFabricContext(ctx, c.L2.SegmentID, endpoint, identity, token)
 		if fabricErr != nil {
 			return fabricErr
 		}
@@ -242,12 +264,12 @@ func runSegmentBrokerNode(parent context.Context, c edge.Config, options bond.Se
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	results := make(chan segmentRunResult, 3)
+	results := make(chan segmentRunResult, 4)
 	active := 2
 	var authorizations map[string]edge.SegmentSocketAuthorization
 	var localAuthorization edge.SegmentSocketAuthorization
 	var eapolTaps *edge.SegmentEAPOLTaps
-	if c.L2.SegmentSocketPath != "" {
+	if c.L2.SegmentSocketPath != "" || c.L2.SegmentListenAddress != "" {
 		loaded, err := loadSegmentAuthorizations(c.L2)
 		if err != nil {
 			return err
@@ -270,28 +292,46 @@ func runSegmentBrokerNode(parent context.Context, c edge.Config, options bond.Se
 			return err
 		}
 		defer eapolTaps.Close()
-		localIdentity := "session-" + hex.EncodeToString(session)
+		localIdentity, identityErr := segmentSessionIdentity(c.Provisioning, session)
+		if identityErr != nil {
+			return identityErr
+		}
 		var ok bool
 		localAuthorization, ok = authorizations[localIdentity]
 		if !ok {
 			return fmt.Errorf("segment member authorization is missing local broker session %q", localIdentity)
 		}
-		active++
-		go func() {
-			results <- segmentRunResult{role: "broker", err: edge.ServeSegmentSocketWithAdminToken(ctx, c.L2.SegmentSocketPath, fabric, authorizations, adminToken)}
-		}()
-		if err := waitForSegmentSocket(ctx, c.L2.SegmentSocketPath, 10*time.Second); err != nil {
-			cancel()
-			for i := 0; i < active-1; i++ {
-				<-results
+		if c.L2.SegmentSocketPath != "" {
+			active++
+			go func() {
+				results <- segmentRunResult{role: "broker_unix", err: edge.ServeSegmentSocketWithAdminToken(ctx, c.L2.SegmentSocketPath, fabric, authorizations, adminToken)}
+			}()
+			if err := waitForSegmentSocket(ctx, c.L2.SegmentSocketPath, 10*time.Second); err != nil {
+				cancel()
+				for i := 0; i < active-1; i++ {
+					<-results
+				}
+				return err
 			}
-			return err
+		}
+		if c.L2.SegmentListenAddress != "" {
+			active++
+			go func() {
+				results <- segmentRunResult{role: "broker_tcp", err: edge.ServeSegmentTCPWithAdminToken(ctx, c.L2.SegmentListenAddress, fabric, authorizations, adminToken)}
+			}()
+			if err := waitForSegmentSocket(ctx, "tcp://"+c.L2.SegmentListenAddress, 10*time.Second); err != nil {
+				cancel()
+				for i := 0; i < active-1; i++ {
+					<-results
+				}
+				return err
+			}
 		}
 	}
 	sessionConfig := c
 	sessionL2 := *c.L2
 	sessionL2.Bridge = nil
-	if c.L2.SegmentSocketPath != "" {
+	if c.L2.SegmentSocketPath != "" || c.L2.SegmentListenAddress != "" {
 		sessionL2.TunnelVLAN = localAuthorization.Port.VLAN
 		sessionL2.MACLimit = localAuthorization.Port.MACLimit
 		sessionL2.BroadcastPPS = localAuthorization.Port.BroadcastPPS
@@ -373,11 +413,8 @@ func loadSegmentAuthorizations(l2 *edge.L2Config) (map[string]edge.SegmentSocket
 		}
 	}
 	for i, member := range members {
-		if !strings.HasPrefix(member.Identity, "session-") || len(member.Identity) != len("session-")+32 {
-			return nil, fmt.Errorf("segment member authorization[%d]: identity must be session- followed by a 32-character session ID", i)
-		}
-		if _, err := hex.DecodeString(strings.TrimPrefix(member.Identity, "session-")); err != nil {
-			return nil, fmt.Errorf("segment member authorization[%d]: identity contains an invalid session ID", i)
+		if !validSegmentSessionIdentity(member.Identity) {
+			return nil, fmt.Errorf("segment member authorization[%d]: identity must be session-<hex session ID> or exit-<exit ID>-session-<hex session ID>", i)
 		}
 		if _, exists := authorizations[member.Identity]; exists {
 			return nil, fmt.Errorf("segment member authorization[%d]: duplicate identity %q", i, member.Identity)
@@ -390,11 +427,15 @@ func loadSegmentAuthorizations(l2 *edge.L2Config) (map[string]edge.SegmentSocket
 			return nil, fmt.Errorf("segment member authorization[%d]: each identity needs a distinct token", i)
 		}
 		seenTokens[string(token)] = true
+		if len(member.MobilityGroup) > 64 || strings.ContainsAny(member.MobilityGroup, " /\\\t\r\n\x00") {
+			return nil, fmt.Errorf("segment member authorization[%d]: mobility_group must be at most 64 characters and contain no whitespace or slashes", i)
+		}
 		if err := member.VLAN.Validate(); err != nil {
 			return nil, fmt.Errorf("segment member authorization[%d] VLAN: %w", i, err)
 		}
-		if member.VLAN.AccessVLAN == 0 && len(member.VLAN.AllowedVLANs) == 0 {
-			return nil, fmt.Errorf("segment member authorization[%d]: vlan must specify an access VLAN or trunk allow-list", i)
+		if member.VLAN.AccessVLAN == 0 && len(member.VLAN.AllowedVLANs) == 0 && member.VLAN.ServiceVLAN == 0 &&
+			(member.VLAN.NativeVLAN != 0 || member.VLAN.CustomerVLAN != 0 || len(member.VLAN.AllowedCustomerVLANs) != 0) {
+			return nil, fmt.Errorf("segment member authorization[%d]: vlan policy is incomplete", i)
 		}
 		staticBindings, err := parseSegmentSourceBindings(member)
 		if err != nil {
@@ -447,7 +488,7 @@ func loadSegmentAuthorizations(l2 *edge.L2Config) (map[string]edge.SegmentSocket
 			}
 		}
 		authorizations[member.Identity] = edge.SegmentSocketAuthorization{Token: token, EAPOLTapName: member.EAPOLTapName, MirrorIngress: mirrorIngress, MirrorEgress: mirrorEgress, Port: bond.L2PortConfig{
-			Name: member.Identity, VLAN: member.VLAN, MACLimit: member.MACLimit,
+			Name: member.Identity, MobilityGroup: member.MobilityGroup, VLAN: member.VLAN, MACLimit: member.MACLimit,
 			BroadcastPPS: member.BroadcastPPS, MulticastPPS: member.MulticastPPS,
 			UnknownUnicastPPS: member.UnknownUnicastPPS, BPDUGuard: member.BPDUGuard, RAGuard: member.RAGuard, IPv4SourceGuard: member.IPv4SourceGuard, IPv6SourceGuard: member.IPv6SourceGuard, MulticastRouter: member.MulticastRouter,
 			StaticSourceBindings: staticBindings, IPv6SourcePrefixes: ipv6SourcePrefixes,
@@ -495,9 +536,6 @@ func loadSegmentAuthorizations(l2 *edge.L2Config) (map[string]edge.SegmentSocket
 	}
 	if len(l2.Bridge.VLANs) == 0 {
 		gatewayVLAN := l2.ExitVLAN.AccessVLAN
-		if gatewayVLAN == 0 {
-			return nil, errors.New("segment broker with one gateway requires l2.exit_vlan.access_vlan")
-		}
 		for identity, authorization := range authorizations {
 			if !segmentPortAdmitsVLAN(authorization.Port.VLAN, gatewayVLAN) {
 				return nil, fmt.Errorf("segment member %q does not admit gateway VLAN %d", identity, gatewayVLAN)
@@ -665,6 +703,10 @@ func parseSegmentPVLANRole(role string) (bond.L2PrivateVLANRole, error) {
 }
 
 func segmentPortAdmitsVLAN(policy bond.L2VLANPolicy, vlan uint16) bool {
+	if policy.AccessVLAN == 0 && policy.NativeVLAN == 0 && policy.ServiceVLAN == 0 && policy.CustomerVLAN == 0 &&
+		len(policy.AllowedVLANs) == 0 && len(policy.AllowedCustomerVLANs) == 0 {
+		return true // Transparent untagged/single-tag membership.
+	}
 	if policy.AccessVLAN != 0 {
 		return policy.AccessVLAN == vlan
 	}
@@ -721,7 +763,11 @@ func waitForSegmentSocket(ctx context.Context, path string, timeout time.Duratio
 	defer tick.Stop()
 	var lastErr error
 	for {
-		conn, err := net.DialTimeout("unix", path, 100*time.Millisecond)
+		network, address := "unix", path
+		if strings.HasPrefix(path, "tcp://") {
+			network, address = "tcp", strings.TrimPrefix(path, "tcp://")
+		}
+		conn, err := net.DialTimeout(network, address, 100*time.Millisecond)
 		if err == nil {
 			// An invalid zero-length control header makes the broker handler exit
 			// immediately instead of occupying an attachment slot until timeout.
@@ -739,6 +785,47 @@ func waitForSegmentSocket(ctx context.Context, path string, timeout time.Duratio
 		case <-tick.C:
 		}
 	}
+}
+
+func segmentSessionIdentity(provisioning *bond.GatewayProvisioning, session []byte) (string, error) {
+	if len(session) != 16 {
+		return "", errors.New("segment identity requires a 16-byte session ID")
+	}
+	sessionHex := hex.EncodeToString(session)
+	if provisioning == nil || provisioning.ExitID == "" {
+		return "session-" + sessionHex, nil
+	}
+	if len(provisioning.ExitID) > 64 {
+		return "", errors.New("segment provisioning exit_id is too long")
+	}
+	for _, c := range provisioning.ExitID {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return "", errors.New("segment provisioning exit_id must use letters, digits, dot, underscore, and dash")
+		}
+	}
+	return "exit-" + provisioning.ExitID + "-session-" + sessionHex, nil
+}
+
+func validSegmentSessionIdentity(identity string) bool {
+	if strings.HasPrefix(identity, "session-") {
+		decoded, err := hex.DecodeString(strings.TrimPrefix(identity, "session-"))
+		return err == nil && len(decoded) == 16
+	}
+	if !strings.HasPrefix(identity, "exit-") {
+		return false
+	}
+	marker := strings.LastIndex(identity, "-session-")
+	if marker <= len("exit-") || marker+len("-session-")+32 != len(identity) {
+		return false
+	}
+	exitID := identity[len("exit-"):marker]
+	for _, c := range exitID {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	decoded, err := hex.DecodeString(identity[marker+len("-session-"):])
+	return err == nil && len(decoded) == 16
 }
 
 func mergeStats(previous, next map[string]any) map[string]any {
@@ -818,27 +905,105 @@ const flowsFile = "/tmp/gamebond-flows"
 
 // controlLoop is the exit's local control surface: SIGHUP reloads the Layer 2 hosts and policy from
 // the config file, and the drain file toggles draining.
-func controlLoop(ctx context.Context, configPath string) {
+func controlLoop(ctx context.Context, configPath, sessionID string, initialProvisioning *bond.GatewayProvisioning, initialL2 *edge.L2Config, requestRestart func()) {
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	draining := false
+	currentMode := bond.GatewayDisabled
+	currentProvisioning := initialProvisioning
+	currentSegmentID, currentSegmentSocket := "", ""
+	if initialL2 != nil {
+		currentSegmentID, currentSegmentSocket = initialL2.SegmentID, initialL2.SegmentSocketPath
+	}
+	if initialProvisioning != nil {
+		currentMode = initialProvisioning.Mode
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-hup:
 			raw, err := os.ReadFile(configPath)
-			if err == nil {
-				err = edge.ReloadL2(raw)
-			}
 			if err != nil {
-				fmt.Fprintf(os.Stdout, "{\"status\":\"l2_reload_failed\",\"error\":%q}\n", err.Error())
-			} else {
-				fmt.Fprintln(os.Stdout, `{"status":"l2_reloaded"}`)
+				fmt.Fprintf(os.Stdout, "{\"status\":\"config_reload_failed\",\"error\":%q}\n", err.Error())
+				continue
 			}
+			updated, _, _, updatedSession, decodeErr := edge.DecodeConfig(raw)
+			expectedSession, sessionErr := hex.DecodeString(sessionID)
+			if decodeErr != nil || sessionErr != nil || !bytes.Equal(updatedSession, expectedSession) {
+				if decodeErr == nil {
+					decodeErr = errors.New("session identity cannot change during config reload")
+				}
+				fmt.Fprintf(os.Stdout, "{\"status\":\"config_reload_failed\",\"error\":%q}\n", decodeErr.Error())
+				continue
+			}
+			if currentProvisioning != nil && updated.Provisioning == nil {
+				fmt.Fprintln(os.Stdout, `{"status":"config_reload_failed","error":"explicit disabled provisioning is required to remove a gateway assignment"}`)
+				continue
+			}
+			previousProvisioning := currentProvisioning
+			newMode := bond.GatewayDisabled
+			if updated.Provisioning != nil {
+				newMode = updated.Provisioning.Mode
+				if currentProvisioning != nil && (updated.Provisioning.Revision < currentProvisioning.Revision ||
+					(updated.Provisioning.Revision == currentProvisioning.Revision && !reflect.DeepEqual(updated.Provisioning, currentProvisioning))) {
+					fmt.Fprintln(os.Stdout, `{"status":"config_reload_failed","error":"provisioning revision must increase when assignment changes"}`)
+					continue
+				}
+				if updateErr := edge.UpdateGatewayProvisioning(sessionID, updated.Provisioning); updateErr != nil {
+					fmt.Fprintf(os.Stdout, "{\"status\":\"provisioning_update_failed\",\"error\":%q}\n", updateErr.Error())
+					if newMode == currentMode {
+						continue
+					}
+				}
+				if currentProvisioning == nil || updated.Provisioning.Revision > currentProvisioning.Revision {
+					copyOf := *updated.Provisioning
+					copyOf.Routes = append([]string(nil), updated.Provisioning.Routes...)
+					currentProvisioning = &copyOf
+				}
+			}
+			if newMode != currentMode {
+				fmt.Fprintf(os.Stdout, "{\"status\":\"gateway_role_transition\",\"from\":%q,\"to\":%q,\"action\":\"restart\"}\n", currentMode, newMode)
+				if requestRestart != nil {
+					requestRestart()
+				}
+				return
+			}
+			if previousProvisioning != nil && updated.Provisioning != nil && newMode != bond.GatewayDisabled && previousProvisioning.Link != updated.Provisioning.Link {
+				fmt.Fprintln(os.Stdout, `{"status":"gateway_link_address_changed","action":"restart"}`)
+				if requestRestart != nil {
+					requestRestart()
+				}
+				return
+			}
+			updatedSegmentID, updatedSegmentSocket := "", ""
+			if updated.L2 != nil {
+				updatedSegmentID, updatedSegmentSocket = updated.L2.SegmentID, updated.L2.SegmentSocketPath
+			}
+			if updatedSegmentID != currentSegmentID || updatedSegmentSocket != currentSegmentSocket {
+				fmt.Fprintln(os.Stdout, `{"status":"gateway_attachment_changed","action":"restart"}`)
+				if requestRestart != nil {
+					requestRestart()
+				}
+				return
+			}
+			if newMode == bond.GatewayPrimary {
+				if err := edge.ReloadL2(raw); err != nil {
+					fmt.Fprintf(os.Stdout, "{\"status\":\"gateway_config_requires_restart\",\"error\":%q}\n", err.Error())
+					if requestRestart != nil {
+						requestRestart()
+					}
+					return
+				} else {
+					fmt.Fprintln(os.Stdout, `{"status":"l2_reloaded"}`)
+				}
+			} else {
+				fmt.Fprintf(os.Stdout, "{\"status\":\"provisioning_reloaded\",\"mode\":%q}\n", newMode)
+			}
+			currentMode = newMode
 		case <-tick.C:
 			// The probe reads this to know when the exit is empty.
 			if n := edge.L2Flows(); n >= 0 {

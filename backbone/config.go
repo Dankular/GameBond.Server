@@ -14,9 +14,8 @@ var interfaceNameRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,14}$`)
 var peerIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$`)
 
 // Config describes the private WireGuard and eBGP mesh inside one exit
-// container. Each peer gets a dedicated WireGuard interface so equal BGP
-// prefixes can use independent next hops without WireGuard AllowedIPs
-// selecting the wrong peer.
+// container. Peers may share an interface and listen port when a provider
+// exposes only one UDP port; their AllowedIPs must remain disjoint.
 type Config struct {
 	RouterID              string   `json:"router_id"`
 	LocalAS               uint32   `json:"local_as"`
@@ -60,7 +59,10 @@ func (c Config) Validate() error {
 	if len(c.Peers) == 0 || len(c.Peers) > 3 {
 		return errors.New("exit_backbone.peers must contain 1..3 peers")
 	}
-	ids, interfaces, endpoints, addresses, ports := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[netip.Addr]bool{}, map[uint16]bool{}
+	ids, endpoints, addresses := map[string]bool{}, map[string]bool{}, map[netip.Addr]bool{}
+	interfaces := map[string]Peer{}
+	ports := map[uint16]string{}
+	interfaceAllowed := map[string][]netip.Prefix{}
 	localNetworks := make([]netip.Prefix, 0, len(c.Peers))
 	for i, peer := range c.Peers {
 		field := fmt.Sprintf("exit_backbone.peers[%d]", i)
@@ -68,10 +70,16 @@ func (c Config) Validate() error {
 			return fmt.Errorf("%s.id is invalid or duplicated", field)
 		}
 		ids[peer.ID] = true
-		if !interfaceNameRE.MatchString(peer.Interface) || interfaces[peer.Interface] {
-			return fmt.Errorf("%s.interface is invalid or duplicated", field)
+		if !interfaceNameRE.MatchString(peer.Interface) {
+			return fmt.Errorf("%s.interface is invalid", field)
 		}
-		interfaces[peer.Interface] = true
+		if first, exists := interfaces[peer.Interface]; exists {
+			if first.ListenPort != peer.ListenPort || first.PrivateKeyFile != peer.PrivateKeyFile {
+				return fmt.Errorf("%s peers sharing an interface must use the same listen port and private key", field)
+			}
+		} else {
+			interfaces[peer.Interface] = peer
+		}
 		localPrefix, e := netip.ParsePrefix(peer.Address)
 		if e != nil || !localPrefix.Addr().Is4() || localPrefix.Addr().IsUnspecified() || localPrefix.Addr().IsMulticast() || localPrefix.Bits() < 30 {
 			return fmt.Errorf("%s.address must be an IPv4 /30..32 host prefix", field)
@@ -90,10 +98,10 @@ func (c Config) Validate() error {
 		if localPrefix.Bits() < 32 && !localPrefix.Contains(peerAddr) {
 			return fmt.Errorf("%s.peer_address must be on-link with address", field)
 		}
-		if peer.ListenPort < 51820 || peer.ListenPort > 51822 || ports[peer.ListenPort] {
-			return fmt.Errorf("%s.listen_port must be unique and in 51820..51822", field)
+		if peer.ListenPort < 51820 || peer.ListenPort > 51822 || ports[peer.ListenPort] != "" && ports[peer.ListenPort] != peer.Interface {
+			return fmt.Errorf("%s.listen_port must be in 51820..51822 and shared only by peers on the same interface", field)
 		}
-		ports[peer.ListenPort] = true
+		ports[peer.ListenPort] = peer.Interface
 		if !validPrivateKeyPath(peer.PrivateKeyFile) {
 			return fmt.Errorf("%s.private_key_file must be under /run/secrets/gamebond-backbone", field)
 		}
@@ -121,6 +129,12 @@ func (c Config) Validate() error {
 				return fmt.Errorf("%s.allowed_ips must contain canonical IPv4 prefixes", field)
 			}
 			allowed = append(allowed, prefix)
+			for _, previous := range interfaceAllowed[peer.Interface] {
+				if previous.Overlaps(prefix) {
+					return fmt.Errorf("%s.allowed_ips overlaps another peer on interface %s", field, peer.Interface)
+				}
+			}
+			interfaceAllowed[peer.Interface] = append(interfaceAllowed[peer.Interface], prefix)
 		}
 		if !prefixListContains(allowed, netip.PrefixFrom(peerAddr, 32)) {
 			return fmt.Errorf("%s.allowed_ips must include the BGP peer address", field)

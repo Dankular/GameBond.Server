@@ -87,6 +87,7 @@ func Start(ctx context.Context, cfg Config) (*Runtime, error) {
 }
 
 func (r *Runtime) createInterfaces(ctx context.Context) error {
+	created := make(map[string]bool)
 	for _, peer := range r.cfg.Peers {
 		if err := checkPrivateKey(peer.PrivateKeyFile); err != nil {
 			return fmt.Errorf("peer %s key: %w", peer.ID, err)
@@ -94,14 +95,20 @@ func (r *Runtime) createInterfaces(ctx context.Context) error {
 		if err := r.pinEndpointRoute(ctx, peer.Endpoint); err != nil {
 			return fmt.Errorf("peer %s endpoint route: %w", peer.ID, err)
 		}
-		if _, err := run(ctx, "ip", "link", "show", "dev", peer.Interface); err == nil {
-			return fmt.Errorf("exit backbone interface %s already exists; refusing to take ownership", peer.Interface)
+		if !created[peer.Interface] {
+			if _, err := run(ctx, "ip", "link", "show", "dev", peer.Interface); err == nil {
+				return fmt.Errorf("exit backbone interface %s already exists; refusing to take ownership", peer.Interface)
+			}
+			if _, err := run(ctx, "ip", "link", "add", "dev", peer.Interface, "type", "wireguard"); err != nil {
+				return fmt.Errorf("create WireGuard interface %s: %w", peer.Interface, err)
+			}
+			r.createdLinks = append(r.createdLinks, peer.Interface)
+			if _, err := run(ctx, "wg", "set", peer.Interface, "private-key", peer.PrivateKeyFile, "listen-port", fmt.Sprint(peer.ListenPort)); err != nil {
+				return fmt.Errorf("configure WireGuard interface %s: %w", peer.Interface, err)
+			}
+			created[peer.Interface] = true
 		}
-		if _, err := run(ctx, "ip", "link", "add", "dev", peer.Interface, "type", "wireguard"); err != nil {
-			return fmt.Errorf("create WireGuard interface %s: %w", peer.Interface, err)
-		}
-		r.createdLinks = append(r.createdLinks, peer.Interface)
-		args := []string{"set", peer.Interface, "private-key", peer.PrivateKeyFile, "listen-port", fmt.Sprint(peer.ListenPort), "peer", peer.PublicKey,
+		args := []string{"set", peer.Interface, "peer", peer.PublicKey,
 			"endpoint", peer.Endpoint, "allowed-ips", strings.Join(peer.AllowedIPs, ",")}
 		if peer.PersistentKeepaliveSeconds != 0 {
 			args = append(args, "persistent-keepalive", fmt.Sprint(peer.PersistentKeepaliveSeconds))

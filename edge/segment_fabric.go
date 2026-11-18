@@ -467,6 +467,10 @@ func (f *SegmentFabric) RSTPStatus() bond.L2RSTPStatus {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// Socket-backed clients do not own the broker's switch instance.
+	if f.remoteSocket != "" || f.sw == nil {
+		return bond.L2RSTPStatus{}
+	}
 	return f.sw.RSTPStatus()
 }
 

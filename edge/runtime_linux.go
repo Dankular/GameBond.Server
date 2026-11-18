@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +22,50 @@ import (
 	"github.com/Dankular/GameBond.Server/l2gw"
 	"golang.org/x/sys/unix"
 )
+
+type provisioningControl struct {
+	updates chan *bond.GatewayProvisioning
+	current *bond.GatewayProvisioning
+}
+
+var provisioningControls = struct {
+	sync.Mutex
+	bySession map[string]*provisioningControl
+}{bySession: make(map[string]*provisioningControl)}
+
+// UpdateGatewayProvisioning queues an authenticated topology assignment for
+// the packet-loop actor owning sessionID. Older or repeated revisions are
+// ignored so config reloads are safe to repeat.
+func UpdateGatewayProvisioning(sessionID string, provisioning *bond.GatewayProvisioning) error {
+	if len(sessionID) != 32 || provisioning == nil {
+		return errors.New("provisioning update requires a session ID and assignment")
+	}
+	if err := provisioning.Validate(); err != nil {
+		return err
+	}
+	provisioningControls.Lock()
+	defer provisioningControls.Unlock()
+	control := provisioningControls.bySession[sessionID]
+	if control == nil {
+		return errors.New("provisioning session is not running")
+	}
+	if control.current != nil && provisioning.Revision <= control.current.Revision {
+		return nil
+	}
+	copyOf := *provisioning
+	copyOf.Routes = append([]string(nil), provisioning.Routes...)
+	control.current = &copyOf
+	select {
+	case control.updates <- &copyOf:
+	default:
+		select {
+		case <-control.updates:
+		default:
+		}
+		control.updates <- &copyOf
+	}
+	return nil
+}
 
 func openTun(name string) (int, error) {
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
@@ -428,6 +473,29 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 		}
 		return unix.Sendto(sock, d.Frame, unix.MSG_DONTWAIT, &unix.SockaddrInet4{Port: int(d.Endpoint.Port()), Addr: d.Endpoint.Addr().As4()})
 	}
+	provisioningUpdates := make(chan *bond.GatewayProvisioning, 1)
+	provisioningID := hex.EncodeToString(session)
+	initialProvisioning := c.Provisioning
+	if initialProvisioning != nil {
+		copyOf := *initialProvisioning
+		copyOf.Routes = append([]string(nil), initialProvisioning.Routes...)
+		initialProvisioning = &copyOf
+	}
+	provisioningControls.Lock()
+	control := &provisioningControl{updates: provisioningUpdates, current: initialProvisioning}
+	if provisioningControls.bySession[provisioningID] != nil {
+		provisioningControls.Unlock()
+		return errors.New("duplicate live provisioning session")
+	}
+	provisioningControls.bySession[provisioningID] = control
+	provisioningControls.Unlock()
+	defer func() {
+		provisioningControls.Lock()
+		if provisioningControls.bySession[provisioningID] == control {
+			delete(provisioningControls.bySession, provisioningID)
+		}
+		provisioningControls.Unlock()
+	}()
 	inject := func(packet []byte) error {
 		if len(packet) > 0 && packet[0] == bond.L2Marker {
 			if l2 == nil {
@@ -456,7 +524,7 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 	encoder := json.NewEncoder(output)
 	receiveBuffer, _ := unix.GetsockoptInt(sock, unix.SOL_SOCKET, unix.SO_RCVBUF)
 	sendBuffer, _ := unix.GetsockoptInt(sock, unix.SOL_SOCKET, unix.SO_SNDBUF)
-	if err = encoder.Encode(map[string]any{"status": "running", "backend": "native_go", "tun": c.TunName, "bind": address.String(), "actual_receive_buffer_bytes": receiveBuffer, "actual_send_buffer_bytes": sendBuffer, "receive_buffer_force_succeeded": forceErr == nil}); err != nil {
+	if err = encoder.Encode(map[string]any{"status": "running", "backend": "native_go", "tun": c.TunName, "bind": address.String(), "gateway_provisioning": c.Provisioning, "actual_receive_buffer_bytes": receiveBuffer, "actual_send_buffer_bytes": sendBuffer, "receive_buffer_force_succeeded": forceErr == nil}); err != nil {
 		return err
 	}
 	buffer := make([]byte, 65536)
@@ -549,6 +617,19 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 				}
 			}
 		}
+		for {
+			select {
+			case provisioning := <-provisioningUpdates:
+				if err := engine.UpdateGatewayProvisioning(provisioning, time.Now(), write); err != nil {
+					fmt.Fprintf(output, "{\"status\":\"provisioning_update_failed\",\"revision\":%d,\"error\":%q}\n", provisioning.Revision, err.Error())
+				} else {
+					fmt.Fprintf(output, "{\"status\":\"provisioning_updated\",\"revision\":%d,\"mode\":%q}\n", provisioning.Revision, provisioning.Mode)
+				}
+			default:
+				goto provisioningDrained
+			}
+		}
+	provisioningDrained:
 		now = time.Now()
 		next, err = engine.Pump(now, write, inject)
 		if err != nil {

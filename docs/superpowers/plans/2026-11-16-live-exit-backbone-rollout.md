@@ -1,6 +1,6 @@
 # Live three-exit backbone rollout
 
-**Status:** topology and per-node configs are prepared; the live mesh is not activated
+**Status:** topology is prepared; the workstation no longer uses SW01 as an exit; the live mesh and shared Layer 2 gateway are not activated
 
 ## Nodes
 
@@ -94,6 +94,20 @@ The current three nodes each run an exit container, but none runs the separate
 support, so that is not yet the required single-authority deployment. The
 gateway owner and its service address must be established before replacing the
 working DHCP path; the active-exit transport must reach that same gateway.
+
+## Planned SW01 Layer 2 authority
+
+The prepared deployment path uses SW01 as the single `home-lan` Layer 2/DHCP
+authority at `10.78.0.1/24`. Its segment broker listens at
+`10.79.0.6:49872`, reachable over the private WireGuard mesh. IONOS and Apps
+attach as passthrough exits, so changing the active GameBond exit does not
+change the shared Layer 2 gateway. Authenticated `GatewayProvisioning` updates
+carry the per-exit gVisor link and gateway assignment to connected clients.
+
+This moves the client's configured gateway/default route with the active exit;
+it does not advertise arbitrary per-client CIDR routes. The deploy helper's
+`-ConfigureGateway -PrimaryExit sw01` path prepares the SW01-first rollout and
+per-exit attachment credentials. It has not been run against the live nodes.
 
 ## Activation and continuity
 

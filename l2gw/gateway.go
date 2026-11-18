@@ -42,6 +42,9 @@ type Host struct {
 	MAC  net.HardwareAddr
 	IP   netip.Addr
 	Name string
+	// ClientDHCP means the client's own stack answers DHCP for this MAC. The address stays reserved
+	// and routable here, but the gateway never replies to the device's DHCP requests.
+	ClientDHCP bool
 }
 
 // Config describes the gateway. Out receives every frame the gateway sends toward the devices.

@@ -54,6 +54,7 @@ type dhcpServer struct {
 	byMAC   map[[6]byte]*lease
 	byIP    map[netip.Addr]*lease
 	static  map[[6]byte]netip.Addr
+	client  map[[6]byte]bool // MACs whose DHCP the client answers
 	staticI map[netip.Addr]bool
 	ingress map[[6]byte]string
 	banned  map[netip.Addr]time.Time // declined addresses
@@ -201,6 +202,9 @@ func parseDHCP(p []byte) (dhcpMessage, bool) {
 func (d *dhcpServer) handle(m dhcpMessage, now time.Time) []byte {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.client[m.chaddr] {
+		return nil // the client's gVisor stack is this device's DHCP server
+	}
 	gw := d.cfg.Address.Addr()
 	if m.serverID.IsValid() && m.serverID != gw {
 		return nil // the client chose another server
@@ -674,6 +678,7 @@ func (d *dhcpServer) setHosts(hosts []Host) error {
 	broadcastIP := netip.AddrFrom4(broadcast)
 	static := map[[6]byte]netip.Addr{}
 	staticI := map[netip.Addr]bool{}
+	client := map[[6]byte]bool{}
 	for _, h := range hosts {
 		if len(h.MAC) != 6 || h.MAC[0]&1 != 0 || !pfx.Contains(h.IP) || h.IP == gw || h.IP == pfx.Masked().Addr() || h.IP == broadcastIP {
 			return errors.New("l2gw: fixed host outside the subnet")
@@ -688,10 +693,13 @@ func (d *dhcpServer) setHosts(hosts []Host) error {
 		}
 		static[m] = h.IP
 		staticI[h.IP] = true
+		if h.ClientDHCP {
+			client[m] = true
+		}
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.static, d.staticI = static, staticI
+	d.static, d.staticI, d.client = static, staticI, client
 	for mac, l := range d.byMAC {
 		if fixed, ok := static[mac]; ok && fixed != l.ip {
 			delete(d.byIP, l.ip)

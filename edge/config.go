@@ -57,6 +57,18 @@ type Config struct {
 	ParityRowsMax   int                         `json:"parity_rows_max"`
 	L2              *L2Config                   `json:"l2"`
 	ExitBackbone    *backbone.Config            `json:"exit_backbone,omitempty"`
+	Provisioning    *bond.GatewayProvisioning   `json:"provisioning,omitempty"`
+	Iperf           []IperfListenerConfig       `json:"iperf,omitempty"`
+}
+
+// IperfListenerConfig opts a node into a private-address benchmark listener.
+// A gateway listener should bind the gateway's configured address; an exit
+// listener should bind its private tunnel address.
+type IperfListenerConfig struct {
+	Kind       string `json:"kind"`
+	Bind       string `json:"bind"`
+	Port       int    `json:"port,omitempty"`
+	Executable string `json:"executable,omitempty"`
 }
 
 // L2Config turns on Ethernet carriage: a TAP port beside the TUN. Frames cross the bond like IP
@@ -66,6 +78,8 @@ type L2Config struct {
 	Enabled                bool                     `json:"enabled"`
 	SegmentID              string                   `json:"segment_id,omitempty"`
 	SegmentSocketPath      string                   `json:"segment_socket_path,omitempty"`
+	SegmentListenAddress   string                   `json:"segment_listen_address,omitempty"`
+	SegmentRemoteAddress   string                   `json:"segment_remote_address,omitempty"`
 	SegmentTokenFile       string                   `json:"segment_token_file,omitempty"`
 	SegmentMembersFile     string                   `json:"segment_members_file,omitempty"`
 	SegmentAdminTokenFile  string                   `json:"segment_admin_token_file,omitempty"`
@@ -234,7 +248,7 @@ func (l *L2Config) validateKernelVXLANAttachments() error {
 	if l.VXLAN != nil {
 		return fmt.Errorf("l2.vxlan static peer overlay cannot be combined with kernel_vxlan_attachments")
 	}
-	if l.Bridge == nil || l.SegmentSocketPath == "" || l.SegmentID == "" {
+	if l.Bridge == nil || (l.SegmentSocketPath == "" && l.SegmentListenAddress == "") || l.SegmentID == "" {
 		return fmt.Errorf("kernel VXLAN TAP attachments require a broker segment gateway")
 	}
 	primaryTap := l.TapName
@@ -273,6 +287,7 @@ func (l *L2Config) validateKernelVXLANAttachments() error {
 type L2SegmentMember struct {
 	Identity             string                   `json:"identity"`
 	TokenHex             string                   `json:"token_hex"`
+	MobilityGroup        string                   `json:"mobility_group,omitempty"`
 	VLAN                 bond.L2VLANPolicy        `json:"vlan"`
 	MACLimit             int                      `json:"mac_limit,omitempty"`
 	BroadcastPPS         float64                  `json:"broadcast_pps,omitempty"`
@@ -471,6 +486,23 @@ type L2Host struct {
 	MAC  string `json:"mac"`
 	IP   string `json:"ip"`
 	Name string `json:"name"`
+	// ClientDHCP delegates this device's DHCP to the client's gVisor stack. The exit keeps the
+	// address reserved, stops answering the MAC, and advertises the host in the gateway provisioning.
+	ClientDHCP bool `json:"client_dhcp,omitempty"`
+}
+
+// clientDHCP lists the fixed hosts whose DHCP the client answers, and the resolvers it hands out.
+func (b *L2Bridge) clientDHCP() ([]bond.GatewayClientHost, []string) {
+	var hosts []bond.GatewayClientHost
+	for _, h := range b.Hosts {
+		if h.ClientDHCP {
+			hosts = append(hosts, bond.GatewayClientHost{MAC: h.MAC, IP: h.IP, Name: h.Name})
+		}
+	}
+	if len(hosts) == 0 {
+		return nil, nil
+	}
+	return hosts, append([]string(nil), b.DNS[:min(len(b.DNS), 3)]...)
 }
 
 var (
@@ -760,8 +792,8 @@ func (l *L2Config) validate() error {
 	if l == nil || !l.Enabled {
 		return nil
 	}
-	if l.VXLAN != nil && (l.Bridge == nil || l.SegmentSocketPath == "" || l.SegmentID == "") {
-		return fmt.Errorf("l2.vxlan requires broker mode with segment_socket_path, segment_id, and l2.bridge")
+	if l.VXLAN != nil && (l.Bridge == nil || (l.SegmentSocketPath == "" && l.SegmentListenAddress == "") || l.SegmentID == "") {
+		return fmt.Errorf("l2.vxlan requires broker mode with a segment listener, segment_id, and l2.bridge")
 	}
 	if err := l.RSTP.validate(); err != nil {
 		return err
@@ -778,23 +810,50 @@ func (l *L2Config) validate() error {
 	if l.SegmentID != "" && !segmentIDRE.MatchString(l.SegmentID) {
 		return fmt.Errorf("l2.segment_id must be 1-64 letters, digits, dot, underscore, colon or dash")
 	}
-	if l.SegmentSocketPath != "" {
-		if l.SegmentID == "" || !strings.HasPrefix(l.SegmentSocketPath, "/") || len(l.SegmentSocketPath) >= 104 {
-			return fmt.Errorf("l2.segment_socket_path requires segment_id and an absolute Unix socket path shorter than 104 bytes")
+	if l.SegmentSocketPath != "" && (!strings.HasPrefix(l.SegmentSocketPath, "/") || len(l.SegmentSocketPath) >= 104) {
+		return fmt.Errorf("l2.segment_socket_path must be an absolute Unix socket path shorter than 104 bytes")
+	}
+	if l.SegmentID == "" && (l.SegmentSocketPath != "" || l.SegmentListenAddress != "" || l.SegmentRemoteAddress != "") {
+		return fmt.Errorf("segment endpoints require l2.segment_id")
+	}
+	if l.SegmentListenAddress != "" {
+		address, err := netip.ParseAddrPort(l.SegmentListenAddress)
+		if err != nil || (!address.Addr().IsPrivate() && !address.Addr().IsLoopback()) || address.Port() == 0 || l.Bridge == nil {
+			return fmt.Errorf("l2.segment_listen_address requires a private or loopback IP:port on the primary gateway")
 		}
-		if l.Bridge != nil && (l.SegmentMembersFile == "" || l.SegmentTokenFile != "") {
-			return fmt.Errorf("l2.segment_members_file is required and segment_token_file is not valid in broker mode")
+	}
+	if l.SegmentRemoteAddress != "" {
+		address, err := netip.ParseAddrPort(l.SegmentRemoteAddress)
+		if err != nil || (!address.Addr().IsPrivate() && !address.Addr().IsLoopback()) || address.Port() == 0 || l.Bridge != nil {
+			return fmt.Errorf("l2.segment_remote_address requires a private or loopback IP:port on a passthrough exit")
 		}
-		if l.Bridge == nil && (l.SegmentTokenFile == "" || l.SegmentMembersFile != "") {
-			return fmt.Errorf("l2.segment_token_file is required and segment_members_file is not valid for a remote session attachment")
+		if l.SegmentSocketPath != "" {
+			return fmt.Errorf("configure only one remote segment endpoint")
 		}
+	}
+	brokerMode := l.Bridge != nil && (l.SegmentSocketPath != "" || l.SegmentListenAddress != "")
+	remoteMode := l.Bridge == nil && (l.SegmentSocketPath != "" || l.SegmentRemoteAddress != "")
+	if l.SegmentListenAddress != "" && l.SegmentSocketPath == "" && l.SegmentMembersFile == "" {
+		return fmt.Errorf("l2.segment_listen_address requires l2.segment_members_file")
+	}
+	if brokerMode && (l.SegmentMembersFile == "" || l.SegmentTokenFile != "") {
+		return fmt.Errorf("l2.segment_members_file is required and segment_token_file is not valid in broker mode")
+	}
+	if remoteMode && (l.SegmentTokenFile == "" || l.SegmentMembersFile != "") {
+		return fmt.Errorf("l2.segment_token_file is required and segment_members_file is not valid for a remote session attachment")
+	}
+	if (l.SegmentMembersFile != "" || l.SegmentTokenFile != "" || l.SegmentAdminTokenFile != "") && !brokerMode && !remoteMode {
+		return fmt.Errorf("l2 segment token and member files require a segment endpoint")
+	}
+	if l.SegmentSocketPath != "" && l.Bridge == nil && !remoteMode {
+		return fmt.Errorf("l2.segment_socket_path without a bridge must be a remote session attachment")
+	}
+	if brokerMode || remoteMode {
 		for field, value := range map[string]string{"segment_token_file": l.SegmentTokenFile, "segment_members_file": l.SegmentMembersFile, "segment_admin_token_file": l.SegmentAdminTokenFile} {
 			if value != "" && (!strings.HasPrefix(value, "/") || len(value) > 4096) {
 				return fmt.Errorf("l2.%s must be an absolute file path", field)
 			}
 		}
-	} else if l.SegmentTokenFile != "" || l.SegmentMembersFile != "" || l.SegmentAdminTokenFile != "" {
-		return fmt.Errorf("l2 segment token and member files require segment_socket_path")
 	}
 	if l.TapName == "" {
 		l.TapName = "gamebond-tap0"
@@ -826,7 +885,7 @@ func (l *L2Config) validate() error {
 		if err := l.MVR.Validate(); err != nil {
 			return fmt.Errorf("l2.mvr: %w", err)
 		}
-		if l.SegmentSocketPath == "" {
+		if l.SegmentSocketPath == "" && l.SegmentListenAddress == "" && l.SegmentRemoteAddress == "" {
 			source := l.MulticastRouterTunnel && edgePolicyAdmitsVLAN(l.TunnelVLAN, l.MVR.MulticastVLAN)
 			if l.Bridge != nil && edgePolicyAdmitsVLAN(l.ExitVLAN, l.MVR.MulticastVLAN) {
 				source = true
@@ -930,7 +989,7 @@ func (l *L2Config) validate() error {
 	// cannot infer trunk membership from its local config. Reserve tag room for
 	// that port even though the broker remains authoritative for VLAN admission.
 	tagRoom := max(l2VLANTagOverhead(l.TunnelVLAN), l2VLANTagOverhead(l.ExitVLAN))
-	if l.SegmentSocketPath != "" {
+	if l.SegmentSocketPath != "" || l.SegmentListenAddress != "" || l.SegmentRemoteAddress != "" {
 		tagRoom = max(tagRoom, 8)
 	} // broker member policy may select a Q-in-Q trunk
 	if tagRoom > l.frameTagRoom {
@@ -977,7 +1036,7 @@ func gatewayStackMTU(config *L2Config) int {
 		return 0
 	}
 	overhead := max(l2VLANTagOverhead(config.TunnelVLAN), l2VLANTagOverhead(config.ExitVLAN))
-	if config.SegmentSocketPath != "" {
+	if config.SegmentSocketPath != "" || config.SegmentListenAddress != "" || config.SegmentRemoteAddress != "" {
 		overhead = max(overhead, 8)
 	}
 	return config.FrameMTU - overhead - bond.EthHeaderLen
@@ -1052,12 +1111,92 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 			return fail(fmt.Errorf("security: %w", err))
 		}
 	}
+	if len(c.Iperf) > 4 {
+		return fail(fmt.Errorf("at most four iperf listeners are allowed"))
+	}
+	seenIperf := make(map[string]bool, len(c.Iperf))
+	for i, listener := range c.Iperf {
+		bind, parseErr := netip.ParseAddr(listener.Bind)
+		if parseErr != nil || (!bind.IsPrivate() && !bind.IsLoopback()) {
+			return fail(fmt.Errorf("iperf[%d].bind must be a private or loopback IP", i))
+		}
+		if listener.Kind != "exit" && listener.Kind != "gateway" {
+			return fail(fmt.Errorf("iperf[%d].kind must be exit or gateway", i))
+		}
+		if listener.Port == 0 {
+			listener.Port = 5201
+			c.Iperf[i].Port = 5201
+		}
+		if listener.Port < 1 || listener.Port > 65535 {
+			return fail(fmt.Errorf("iperf[%d].port must be 1..65535", i))
+		}
+		key := net.JoinHostPort(bind.String(), strconv.Itoa(listener.Port))
+		if seenIperf[key] {
+			return fail(fmt.Errorf("duplicate iperf listener address %s", key))
+		}
+		seenIperf[key] = true
+	}
 	session, err := hex.DecodeString(c.Session)
 	if err != nil || len(session) != 16 {
 		return fail(fmt.Errorf("invalid session identifier"))
 	}
 	if err := c.L2.validate(); err != nil {
 		return fail(err)
+	}
+	if c.L2 != nil && c.L2.Bridge != nil {
+		hosts, dns := c.L2.Bridge.clientDHCP()
+		switch {
+		case len(hosts) == 0:
+		case c.Provisioning == nil || c.Provisioning.Mode != bond.GatewayPrimary:
+			return fail(fmt.Errorf("l2.bridge.hosts client_dhcp requires primary gateway provisioning (a passthrough exit lists the hosts in provisioning.client_hosts)"))
+		default:
+			c.Provisioning.ClientHosts, c.Provisioning.ClientDNS = hosts, dns
+		}
+	}
+	if c.Provisioning != nil {
+		if err := c.Provisioning.Validate(); err != nil {
+			return fail(fmt.Errorf("provisioning: %w", err))
+		}
+		if c.L2 == nil || !c.L2.Enabled || c.L2.SegmentID != c.Provisioning.SegmentID {
+			return fail(fmt.Errorf("provisioning segment must match enabled l2.segment_id"))
+		}
+		switch c.Provisioning.Mode {
+		case bond.GatewayPrimary:
+			if c.L2.Bridge == nil {
+				return fail(fmt.Errorf("primary gateway provisioning requires l2.bridge"))
+			}
+			if len(c.L2.Bridge.VLANs) == 0 {
+				gatewayPrefix, parseErr := netip.ParsePrefix(c.L2.Bridge.Address)
+				exitAddress, exitErr := netip.ParseAddr(c.Provisioning.Link.ExitAddress)
+				clientPrefix, clientErr := netip.ParsePrefix(c.Provisioning.Link.ClientAddress)
+				if parseErr != nil || exitErr != nil || clientErr != nil || gatewayPrefix.Addr() != exitAddress || gatewayPrefix.Masked() != clientPrefix.Masked() {
+					return fail(fmt.Errorf("primary gateway link addresses must share l2.bridge.address subnet and exit_address must be the gateway address"))
+				}
+				clientAddress := clientPrefix.Addr()
+				if clientAddress == gatewayPrefix.Addr() {
+					return fail(fmt.Errorf("gateway link client address must differ from the DHCP gateway"))
+				}
+				dhcpStart, startErr := netip.ParseAddr(c.L2.Bridge.DHCPStart)
+				dhcpEnd, endErr := netip.ParseAddr(c.L2.Bridge.DHCPEnd)
+				if startErr == nil && endErr == nil && clientAddress.Compare(dhcpStart) >= 0 && clientAddress.Compare(dhcpEnd) <= 0 {
+					return fail(fmt.Errorf("gateway link client address must be reserved outside the DHCP pool"))
+				}
+				for _, host := range c.L2.Bridge.Hosts {
+					if host.IP == clientAddress.String() {
+						return fail(fmt.Errorf("gateway link client address conflicts with a reserved DHCP host"))
+					}
+				}
+			}
+		case bond.GatewayPassthrough:
+			if c.L2.Bridge != nil || (c.L2.SegmentSocketPath == "" && c.L2.SegmentRemoteAddress == "") {
+				return fail(fmt.Errorf("passthrough provisioning requires a broker-attached segment and no local l2.bridge"))
+			}
+		case bond.GatewayDisabled:
+			if c.L2.Bridge != nil {
+				return fail(fmt.Errorf("disabled provisioning cannot configure a local l2.bridge"))
+			}
+		}
+		options.GatewayProvisioning = c.Provisioning
 	}
 	if c.ExitBackbone != nil {
 		if err := c.ExitBackbone.Validate(); err != nil {
@@ -1088,6 +1227,19 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 			return fail(fmt.Errorf("lan_tunnel_ips must be distinct"))
 		}
 		options.DeviceIPs = append(options.DeviceIPs, ip)
+	}
+	if c.Provisioning != nil && c.Provisioning.Mode != bond.GatewayDisabled {
+		linkPrefix, parseErr := netip.ParsePrefix(c.Provisioning.Link.ClientAddress)
+		if parseErr != nil {
+			return fail(fmt.Errorf("provisioning link client address: %w", parseErr))
+		}
+		linkIP := linkPrefix.Addr()
+		if linkIP == options.ClientIP {
+			return fail(fmt.Errorf("provisioning link client address conflicts with client_tunnel_ip"))
+		}
+		if !slices.Contains(options.DeviceIPs, linkIP) {
+			options.DeviceIPs = append(options.DeviceIPs, linkIP)
+		}
 	}
 	options.InitialRate = c.InitialRate
 	options.MaximumRate = c.MaximumRate

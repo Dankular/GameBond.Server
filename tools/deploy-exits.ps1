@@ -1,7 +1,11 @@
 param(
     [string]$ImageTag,
     [string]$SshKeyPath = (Join-Path $env:USERPROFILE 'Desktop\privkey.ppk'),
-    [switch]$EnableBackbone
+    [switch]$EnableBackbone,
+    [switch]$ConfigureGateway,
+    [string[]]$GatewayRoutes = @(),
+    [ValidateSet('IONOS', 'Apps', 'sw01')]
+    [string]$PrimaryExit = 'sw01'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,9 +18,34 @@ $PscpPath = 'C:\Program Files (x86)\PuTTY\pscp.exe'
 $AppsHostKey = 'ssh-ed25519 255 SHA256:aEUdaCw8C09l+TUWYKqOgf05ty6ojqKueAZ65lK3UwI'
 $RegistryConfigOnApps = '/root/.docker/config.json'
 $ImageName = 'gitea.app.khosa.co/dan/gamebond-server'
+$GatewayTopologyID = 'home'
+$GatewaySegmentID = 'home-lan'
+$GatewayAddress = '10.78.0.1'
+$GatewayPrefix = '10.78.0.0/24'
+$GatewayClientAddress = '10.78.0.2/24'
+$GatewayMTU = 1400
+$SegmentTCPPort = 49872
+$GatewayBridge = [ordered]@{
+    address = '10.78.0.1/24'
+    dhcp_start = '10.78.0.100'
+    dhcp_end = '10.78.0.249'
+    dns = $GatewayDNS
+    hosts = @(
+        # client_dhcp: the client's gVisor stack answers DHCP for these (the AP and the PS5 behind it).
+        # Only list a device here if it sits behind the client's L2 adapter: the exit stops answering it.
+        [ordered]@{ mac = 'c0:15:1b:b2:80:ac'; ip = '10.78.0.10'; name = 'PS5'; client_dhcp = $true },
+        [ordered]@{ mac = '1c:61:b4:39:88:e8'; ip = '10.78.0.11'; name = 'Archer'; client_dhcp = $true },
+        [ordered]@{ mac = '9e:b8:14:e2:7d:98'; ip = '10.78.0.12'; name = 'Laptop' }
+    )
+}
+# Resolvers the client hands to its delegated hosts (at most 3 IPv4). Also used as the bridge DNS.
+$GatewayDNS = @()
 $Nodes = @(
     [pscustomobject]@{
         Name = 'IONOS'
+        ExitID = 'ionos-exit'
+        GatewayPriority = 1
+        BackboneAddress = '10.79.0.1'
         Host = '194.164.124.139'
         Project = 'gamebond-exit'
         WorkDir = '/opt/gamebond/releases/exit-64b7d7a'
@@ -25,10 +54,13 @@ $Nodes = @(
         ConfigPath = '/opt/gamebond/releases/exit-64b7d7a/configs/server.json'
         BackboneConfig = 'backbone/ionos.json'
         BackbonePeerIPs = @('138.199.201.16', '195.154.119.136')
-        HostKey = ''
+        HostKey = 'ssh-ed25519 255 SHA256:GHgyVmHR0Z2nG2SOW9gdB5VFG5q/c+GvKAseDnEqAR4'
     },
     [pscustomobject]@{
         Name = 'Apps'
+        ExitID = 'apps-exit'
+        GatewayPriority = 2
+        BackboneAddress = '10.79.0.2'
         Host = '138.199.201.16'
         Project = 'gamebond-native'
         WorkDir = '/opt/gamebond/releases/native-live'
@@ -41,6 +73,9 @@ $Nodes = @(
     },
     [pscustomobject]@{
         Name = 'sw01'
+        ExitID = 'sw01-exit'
+        GatewayPriority = 3
+        BackboneAddress = '10.79.0.6'
         Host = '195.154.119.136'
         Project = 'gamebond-native'
         WorkDir = '/opt/gamebond/releases/native-live'
@@ -49,9 +84,23 @@ $Nodes = @(
         ConfigPath = '/opt/gamebond/releases/native-live/configs/local-server.json'
         BackboneConfig = 'backbone/sw01.json'
         BackbonePeerIPs = @('194.164.124.139', '138.199.201.16')
-        HostKey = ''
+        HostKey = 'ssh-ed25519 255 SHA256:XCISmhReqHz3imFknVlKQMFW1trp8sfES9c4PhSNlAg'
     }
 )
+
+if ($ConfigureGateway) {
+    # Cross-exit L2 attachment uses the private WireGuard/BGP mesh.
+    $EnableBackbone = $true
+    if ($GatewayRoutes.Count -gt 32) { throw 'GatewayRoutes supports at most 32 IPv4 prefixes.' }
+    foreach ($route in $GatewayRoutes) {
+        $parsedRoute = $null
+        if (-not [System.Net.IPNetwork]::TryParse($route, [ref]$parsedRoute) -or
+            $parsedRoute.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork -or
+            $parsedRoute.PrefixLength -eq 0 -or $parsedRoute.ToString() -ne $route) {
+            throw "Gateway route must be a canonical non-default IPv4 CIDR: $route"
+        }
+    }
+}
 
 if (-not (Test-Path -LiteralPath $PlinkPath) -or -not (Test-Path -LiteralPath $PscpPath)) {
     throw 'PuTTY plink.exe and pscp.exe are required.'
@@ -157,12 +206,14 @@ function Copy-FromNode {
 $RemoteDeployCode = @'
 import json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time
 
-name, project, work, service, container, auth_file, image, config_path, backbone_file, overlay_file, firewall_file, unit_file = sys.argv[1:]
+name, project, work, service, container, auth_file, image, config_path, backbone_file, overlay_file, firewall_file, unit_file, gateway_file = sys.argv[1:]
 compose_file = os.path.join(work, "compose.yaml")
 env_file = os.path.join(work, "deploy.env")
 compose = ["docker", "compose", "--project-name", project, "--env-file", env_file, "-f", compose_file]
 overlay_target = os.path.join(work, "compose.backbone.legacy.yaml")
 backbone_enabled = bool(config_path)
+gateway_enabled = bool(gateway_file)
+gateway_plan = json.loads(pathlib.Path(gateway_file).read_text(encoding="utf-8")) if gateway_enabled else None
 if backbone_enabled:
     compose += ["-f", overlay_target]
 auth_dir = tempfile.mkdtemp(prefix="gb-registry-")
@@ -179,6 +230,8 @@ old_firewall_unit = None
 firewall_script_existed = False
 firewall_unit_existed = False
 changed_firewall = False
+changed_gateway = False
+old_gateway_files = {}
 
 def run(args, **kwargs):
     kwargs.setdefault("stdout", subprocess.PIPE)
@@ -218,6 +271,63 @@ def set_backbone_value(contents, backbone):
     config["exit_backbone"] = backbone
     return (json.dumps(config, indent=2) + "\n").encode("utf-8")
 
+def set_gateway_value(contents, plan):
+    config = json.loads(contents)
+    l2 = config.get("l2")
+    if not isinstance(l2, dict) or l2.get("enabled") is not True:
+        raise RuntimeError("gateway provisioning requires enabled l2 config")
+    for field in ("bridge", "segment_socket_path", "segment_listen_address", "segment_remote_address",
+                  "segment_token_file", "segment_members_file"):
+        l2.pop(field, None)
+    l2["segment_id"] = plan["segment_id"]
+    l2["segment_token_file"] = "/run/secrets/gamebond-backbone/segment-attachment.token"
+    if plan["primary"]:
+        l2["bridge"] = plan["bridge"]
+        l2["segment_listen_address"] = plan["listen_address"]
+        l2["segment_members_file"] = "/run/secrets/gamebond-backbone/segment-members.json"
+        l2.pop("segment_token_file", None)
+    else:
+        l2["segment_remote_address"] = plan["primary_address"]
+    config["provisioning"] = plan["provisioning"]
+    return (json.dumps(config, indent=2) + "\n").encode("utf-8")
+
+def gateway_secret_dir():
+    value = "./secrets/backbone"
+    for line in pathlib.Path(env_file).read_text(encoding="utf-8").splitlines():
+        if line.startswith("GAMEBOND_BACKBONE_KEYS_DIR="):
+            value = line.split("=", 1)[1].strip().strip('"').strip("'")
+            break
+    path = pathlib.Path(value)
+    if not path.is_absolute():
+        path = pathlib.Path(work) / path
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+def write_gateway_secrets(plan):
+    root = gateway_secret_dir()
+    members_path = root / "segment-members.json"
+    token_path = root / "segment-attachment.token"
+    paths = (members_path, token_path)
+    for path in paths:
+        old_gateway_files[str(path)] = path.read_bytes() if path.exists() else None
+    if plan["primary"]:
+        members_data = (json.dumps(plan["members"], indent=2) + "\n").encode("utf-8")
+        write_atomic(str(members_path), members_data, default_mode=0o600)
+        token_path.unlink(missing_ok=True)
+    elif members_path.exists():
+        members_path.unlink()
+    if not plan["primary"]:
+        token_data = (plan["token_hex"] + "\n").encode("ascii")
+        write_atomic(str(token_path), token_data, default_mode=0o600)
+
+def restore_gateway_secrets():
+    for path, contents in old_gateway_files.items():
+        if contents is None:
+            pathlib.Path(path).unlink(missing_ok=True)
+        else:
+            write_atomic(path, contents, default_mode=0o600)
+
 try:
     details = json.loads(subprocess.check_output(["docker", "inspect", container], text=True))[0]
     labels = details["Config"].get("Labels") or {}
@@ -228,17 +338,35 @@ try:
 
     current_health = (details["State"].get("Health") or {}).get("Status", details["State"].get("Status", "unknown"))
     current_env = pathlib.Path(env_file).read_text(encoding="utf-8")
-    already_configured = not backbone_enabled
+    already_configured = not backbone_enabled and not gateway_enabled
     if backbone_enabled:
-        current_config = json.loads(pathlib.Path(config_path).read_text(encoding="utf-8"))
+        current_config_bytes = pathlib.Path(config_path).read_bytes()
+        current_config = json.loads(current_config_bytes)
         requested_backbone = json.loads(pathlib.Path(backbone_file).read_text(encoding="utf-8"))
+        requested_config = set_backbone_value(current_config_bytes, requested_backbone)
+        if gateway_enabled:
+            requested_config = set_gateway_value(requested_config, gateway_plan)
+        config_matches = current_config_bytes == requested_config
         ports = details.get("NetworkSettings", {}).get("Ports") or {}
         expected_ports = all(ports.get(port) for port in ("51820/udp", "51821/udp"))
         firewall_active = subprocess.run(["systemctl", "is-active", "--quiet", "gamebond-backbone-firewall.service"]).returncode == 0
         overlay_matches = os.path.isfile(overlay_target) and pathlib.Path(overlay_target).read_bytes() == pathlib.Path(overlay_file).read_bytes()
         firewall_matches = os.path.isfile("/usr/local/sbin/gamebond-backbone-firewall") and pathlib.Path("/usr/local/sbin/gamebond-backbone-firewall").read_bytes() == pathlib.Path(firewall_file).read_bytes()
         old_backbone_active = current_config.get("exit_backbone") is not None or expected_ports or firewall_active
-        already_configured = current_config.get("exit_backbone") == requested_backbone and overlay_matches and firewall_matches and expected_ports and firewall_active
+        gateway_matches = True
+        if gateway_enabled:
+            secret_root = gateway_secret_dir()
+            token_path = secret_root / "segment-attachment.token"
+            members_path = secret_root / "segment-members.json"
+            if gateway_plan["primary"]:
+                expected_members = (json.dumps(gateway_plan["members"], indent=2) + "\n").encode("utf-8")
+                members_match = members_path.is_file() and members_path.read_bytes() == expected_members
+                token_matches = not token_path.exists()
+            else:
+                members_match = not members_path.exists()
+                token_matches = token_path.is_file() and token_path.read_bytes() == (gateway_plan["token_hex"] + "\n").encode("ascii")
+            gateway_matches = token_matches and members_match
+        already_configured = config_matches and overlay_matches and firewall_matches and expected_ports and firewall_active and gateway_matches
     if details["Config"].get("Image") == image and current_health == "healthy" and "GAMEBOND_IMAGE=" + image in current_env.splitlines() and already_configured:
         print(json.dumps({"host": name, "image": image, "image_id": details["Image"], "health": current_health, "skipped": True}))
         sys.exit(0)
@@ -248,7 +376,9 @@ try:
     os.chmod(os.path.join(auth_dir, "config.json"), 0o600)
     pull_env = os.environ.copy()
     pull_env["DOCKER_CONFIG"] = auth_dir
-    run(["docker", "pull", image], env=pull_env)
+    if subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL).returncode != 0:
+        run(["docker", "pull", image], env=pull_env)
 
     old_env = pathlib.Path(env_file).read_bytes()
     env_stat = os.stat(env_file)
@@ -257,7 +387,12 @@ try:
         old_config = pathlib.Path(config_path).read_bytes()
         config_stat = os.stat(config_path)
         requested_backbone = json.loads(pathlib.Path(backbone_file).read_text(encoding="utf-8"))
-        write_atomic(config_path, set_backbone_value(old_config, requested_backbone), config_stat)
+        new_config = set_backbone_value(old_config, requested_backbone)
+        if gateway_enabled:
+            new_config = set_gateway_value(new_config, gateway_plan)
+            changed_gateway = True
+            write_gateway_secrets(gateway_plan)
+        write_atomic(config_path, new_config, config_stat)
         changed_backbone = True
         overlay_existed = os.path.exists(overlay_target)
         overlay_stat = os.stat(overlay_target) if overlay_existed else None
@@ -318,12 +453,11 @@ except Exception as error:
         try:
             failed_logs = subprocess.run(["docker", "logs", "--tail", "40", failed_id], stdout=subprocess.PIPE,
                                          stderr=subprocess.STDOUT, text=True, check=False).stdout
-            for line in failed_logs.splitlines():
-                if any(word in line.lower() for word in ("error", "failed", "backbone", "wireguard", "bgp", "frr")):
-                    print("CONTAINER_LOG: " + line[:1800])
+            for line in failed_logs.splitlines()[-12:]:
+                print("CONTAINER_LOG: " + line[:1200])
         except Exception as log_error:
             print("CONTAINER_LOG_ERROR: " + repr(log_error))
-    if (changed_env and old_env is not None) or (changed_backbone and old_config is not None) or changed_firewall:
+    if (changed_env and old_env is not None) or (changed_backbone and old_config is not None) or changed_firewall or changed_gateway:
         try:
             if changed_env and old_env is not None:
                 write_atomic(env_file, old_env, os.stat(env_file))
@@ -338,6 +472,8 @@ except Exception as error:
                     except FileNotFoundError:
                         pass
                     rollback_compose = compose[:-2]
+            if changed_gateway:
+                restore_gateway_secrets()
             if changed_firewall:
                 if not firewall_active:
                     subprocess.run(["systemctl", "disable", "--now", "gamebond-backbone-firewall.service"], check=False,
@@ -362,7 +498,7 @@ except Exception as error:
             pass
     raise
 finally:
-    for path in (auth_file, backbone_file, overlay_file, firewall_file, unit_file):
+    for path in (auth_file, backbone_file, overlay_file, firewall_file, unit_file, gateway_file):
         if path:
             try:
                 os.unlink(path)
@@ -372,11 +508,96 @@ finally:
 '@
 
 try {
+    $GatewayPlanFiles = @{}
+    $DeployNodes = @($Nodes)
+    if ($ConfigureGateway) {
+        $primaryNode = @($Nodes | Where-Object Name -eq $PrimaryExit)
+        if ($primaryNode.Count -ne 1) { throw "Unknown primary gateway exit: $PrimaryExit" }
+        $primaryNode = $primaryNode[0]
+
+        # The segment broker authorizes each passthrough exit by the stable
+        # identity derived from that exit's configured GameBond session.
+        $sessionIDs = @{}
+        foreach ($node in $Nodes) {
+            $localServerConfig = Join-Path $TempRoot "$($node.Name)-server.json"
+            Copy-FromNode $node $node.ConfigPath $localServerConfig
+            $serverConfig = Get-Content -Raw -LiteralPath $localServerConfig | ConvertFrom-Json
+            $sessionID = [string]$serverConfig.session
+            if ($sessionID -notmatch '^[0-9a-fA-F]{32}$') {
+                throw "$($node.Name) server config must contain a 16-byte hexadecimal session before gateway provisioning"
+            }
+            $sessionIDs[$node.Name] = $sessionID.ToLowerInvariant()
+        }
+
+        $memberTokens = @{}
+        foreach ($node in $Nodes) {
+            $token = [byte[]]::new(32)
+            [Security.Cryptography.RandomNumberGenerator]::Fill($token)
+            $memberTokens[$node.Name] = [Convert]::ToHexString($token).ToLowerInvariant()
+            [Array]::Clear($token, 0, $token.Length)
+        }
+
+        $members = [System.Collections.Generic.List[object]]::new()
+        foreach ($node in $Nodes) {
+            $null = $members.Add([ordered]@{
+                identity = "exit-$($node.ExitID)-session-$($sessionIDs[$node.Name])"
+                token_hex = $memberTokens[$node.Name]
+                mobility_group = 'home-exit-mesh'
+                vlan = [ordered]@{}
+            })
+        }
+
+        $revision = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $listenAddress = "$($primaryNode.BackboneAddress):$SegmentTCPPort"
+        foreach ($node in $Nodes) {
+            $isPrimary = $node.Name -eq $PrimaryExit
+            $mode = if ($isPrimary) { 'primary' } else { 'passthrough' }
+            $provisioning = [ordered]@{
+                revision = $revision
+                topology_id = $GatewayTopologyID
+                segment_id = $GatewaySegmentID
+                exit_id = $node.ExitID
+                mode = $mode
+                link = [ordered]@{
+                    client_address = $GatewayClientAddress
+                    exit_address = $GatewayAddress
+                    mtu = $GatewayMTU
+                }
+                gateway_address = $GatewayAddress
+                dhcp_authority_id = $primaryNode.ExitID
+            }
+            if ($GatewayRoutes.Count -gt 0) { $provisioning.routes = @($GatewayRoutes) }
+            # Every exit advertises the same delegation, so the client serves the same hosts on any exit.
+            $delegated = @($GatewayBridge.hosts | Where-Object { $_.client_dhcp } | ForEach-Object { [ordered]@{ mac = $_.mac; ip = $_.ip; name = $_.name } })
+            if ($delegated.Count -gt 0) {
+                $provisioning.client_hosts = $delegated
+                if ($GatewayDNS.Count -gt 0) { $provisioning.client_dns = @($GatewayDNS) }
+            }
+            $plan = [ordered]@{
+                primary = $isPrimary
+                segment_id = $GatewaySegmentID
+                bridge = $GatewayBridge
+                listen_address = $listenAddress
+                primary_address = $listenAddress
+                token_hex = if ($isPrimary) { '' } else { $memberTokens[$node.Name] }
+                members = if ($isPrimary) { @($members.ToArray()) } else { @() }
+                provisioning = $provisioning
+            }
+            $gatewayPlanPath = Join-Path $TempRoot "gateway-$($node.Name).json"
+            $planJson = ConvertTo-Json -InputObject $plan -Depth 30
+            [IO.File]::WriteAllText($gatewayPlanPath, $planJson + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+            $GatewayPlanFiles[$node.Name] = $gatewayPlanPath
+        }
+
+        # Bring the shared Layer 2 authority up before exits begin attaching to it.
+        $DeployNodes = @($primaryNode) + @($Nodes | Where-Object Name -ne $PrimaryExit)
+    }
+
     # Apps is already authorized for the private Gitea registry. Stage its Docker
     # auth file only for the duration of this rollout; the script never prints it.
     Copy-FromNode $Nodes[1] $RegistryConfigOnApps $AuthLocal
 
-    foreach ($node in $Nodes) {
+    foreach ($node in $DeployNodes) {
         Write-Host "Deploying $Image to $($node.Name)"
         $nonce = [guid]::NewGuid().ToString('N')
         $remoteAuth = "/tmp/gb-registry-$nonce.json"
@@ -387,6 +608,7 @@ try {
         $remoteConfigPath = ''
         $remoteFirewall = ''
         $remoteFirewallUnit = ''
+        $remoteGateway = ''
         if ($EnableBackbone) {
             $localConfig = Join-Path $PSScriptRoot $node.BackboneConfig
             $remoteConfig = "/tmp/gb-backbone-$nonce.json"
@@ -405,9 +627,13 @@ try {
             Copy-ToNode $node $localFirewall $remoteFirewall
             Copy-ToNode $node $localFirewallUnitPrepared $remoteFirewallUnit
         }
+        if ($ConfigureGateway) {
+            $remoteGateway = "/tmp/gb-gateway-$nonce.json"
+            Copy-ToNode $node $GatewayPlanFiles[$node.Name] $remoteGateway
+        }
 
         $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($RemoteDeployCode))
-        $remoteCommand = "printf '%s' '$payload' | base64 -d | python3 - '$($node.Name)' '$($node.Project)' '$($node.WorkDir)' '$($node.Service)' '$($node.Container)' '$remoteAuth' '$Image' '$remoteConfigPath' '$remoteConfig' '$remoteOverlay' '$remoteFirewall' '$remoteFirewallUnit'"
+        $remoteCommand = "printf '%s' '$payload' | base64 -d | python3 - '$($node.Name)' '$($node.Project)' '$($node.WorkDir)' '$($node.Service)' '$($node.Container)' '$remoteAuth' '$Image' '$remoteConfigPath' '$remoteConfig' '$remoteOverlay' '$remoteFirewall' '$remoteFirewallUnit' '$remoteGateway'"
         $output = Invoke-Plink $node $remoteCommand
         $summaryLine = @($output -split "`r?`n" | Where-Object { $_.Trim().StartsWith('{') } | Select-Object -Last 1)
         if (-not $summaryLine) { throw "$($node.Name) deploy did not return a summary: $output" }
@@ -417,7 +643,7 @@ try {
     }
 
     $imageIds = @($DeployResults | Select-Object -ExpandProperty image_id | Sort-Object -Unique)
-    if ($DeployResults.Count -ne $Nodes.Count -or $imageIds.Count -ne 1) {
+    if ($DeployResults.Count -ne $DeployNodes.Count -or $imageIds.Count -ne 1) {
         throw 'Rollout incomplete or deployed image IDs differ.'
     }
 

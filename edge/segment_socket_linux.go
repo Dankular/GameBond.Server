@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -139,17 +140,51 @@ func ServeSegmentSocketWithAdminToken(ctx context.Context, socketPath string, fa
 		listener.Close()
 		return errors.New("segment socket: listener path changed during setup")
 	}
-	serverAuthorizations := make(map[string]SegmentSocketAuthorization, len(authorizations))
-	for identity, authorization := range authorizations {
-		authorization.Token = slices.Clone(authorization.Token)
-		serverAuthorizations[identity] = authorization
-	}
 	defer func() {
 		listener.Close()
 		if current, err := os.Lstat(socketPath); err == nil && os.SameFile(pathInfo, current) {
 			_ = os.Remove(socketPath)
 		}
 	}()
+	return serveSegmentListener(ctx, listener, fabric, authorizations, adminToken)
+}
+
+// ServeSegmentTCP exposes the same authenticated attachment protocol over a
+// private WireGuard/BGP underlay. The listener rejects public bind addresses;
+// callers must keep this port reachable only through the private mesh.
+func ServeSegmentTCP(ctx context.Context, address string, fabric *SegmentFabric, authorizations map[string]SegmentSocketAuthorization) error {
+	return ServeSegmentTCPWithAdminToken(ctx, address, fabric, authorizations, nil)
+}
+
+// ServeSegmentTCPWithAdminToken also enables the broker MAC-authorization API.
+func ServeSegmentTCPWithAdminToken(ctx context.Context, address string, fabric *SegmentFabric, authorizations map[string]SegmentSocketAuthorization, adminToken []byte) error {
+	if ctx == nil || fabric == nil || fabric.Identity() == "" {
+		return errors.New("segment socket: context and named fabric are required")
+	}
+	endpoint, err := netip.ParseAddrPort(address)
+	if err != nil || (!endpoint.Addr().IsPrivate() && !endpoint.Addr().IsLoopback()) || endpoint.Port() == 0 {
+		return errors.New("segment socket: TCP listen address must be a private or loopback IP and non-zero port")
+	}
+	if err := validateSegmentSocketAuthorizations(authorizations); err != nil {
+		return err
+	}
+	if len(adminToken) != 0 && (len(adminToken) < 32 || len(adminToken) > 128) {
+		return errors.New("segment socket: broker admin token must be 32..128 bytes")
+	}
+	listener, err := net.Listen("tcp", endpoint.String())
+	if err != nil {
+		return fmt.Errorf("segment socket: TCP listen: %w", err)
+	}
+	return serveSegmentListener(ctx, listener, fabric, authorizations, adminToken)
+}
+
+func serveSegmentListener(ctx context.Context, listener net.Listener, fabric *SegmentFabric, authorizations map[string]SegmentSocketAuthorization, adminToken []byte) error {
+	serverAuthorizations := make(map[string]SegmentSocketAuthorization, len(authorizations))
+	for identity, authorization := range authorizations {
+		authorization.Token = slices.Clone(authorization.Token)
+		serverAuthorizations[identity] = authorization
+	}
+	defer listener.Close()
 	stopWatch := make(chan struct{})
 	defer close(stopWatch)
 	go func() {
@@ -224,8 +259,9 @@ func validateSegmentSocketAuthorizations(authorizations map[string]SegmentSocket
 		if err := authorization.Port.VLAN.Validate(); err != nil {
 			return fmt.Errorf("segment socket: identity %q VLAN policy: %w", identity, err)
 		}
-		if authorization.Port.VLAN.AccessVLAN == 0 && len(authorization.Port.VLAN.AllowedVLANs) == 0 {
-			return fmt.Errorf("segment socket: identity %q must have an explicit access VLAN or trunk allow-list", identity)
+		if authorization.Port.VLAN.AccessVLAN == 0 && len(authorization.Port.VLAN.AllowedVLANs) == 0 && authorization.Port.VLAN.ServiceVLAN == 0 &&
+			(authorization.Port.VLAN.NativeVLAN != 0 || authorization.Port.VLAN.CustomerVLAN != 0 || len(authorization.Port.VLAN.AllowedCustomerVLANs) != 0) {
+			return fmt.Errorf("segment socket: identity %q has an incomplete VLAN policy", identity)
 		}
 		if authorization.QueueDepth < 0 || authorization.QueueDepth > maxSegmentQueue {
 			return fmt.Errorf("segment socket: identity %q queue depth must be 0..%d", identity, maxSegmentQueue)
@@ -244,8 +280,11 @@ func NewRemoteSegmentFabric(segmentID, socketPath, attachmentIdentity string, to
 // NewRemoteSegmentFabricContext builds a remote adapter whose bounded startup
 // retry is canceled when its owning edge session is stopped.
 func NewRemoteSegmentFabricContext(ctx context.Context, segmentID, socketPath, attachmentIdentity string, token []byte) (*SegmentFabric, error) {
-	if ctx == nil || segmentID == "" || len(segmentID) > 128 || !filepath.IsAbs(socketPath) || len(socketPath) >= 104 || attachmentIdentity == "" || len(attachmentIdentity) > 128 || len(token) < 32 || len(token) > 128 {
+	if ctx == nil || segmentID == "" || len(segmentID) > 128 || attachmentIdentity == "" || len(attachmentIdentity) > 128 || len(token) < 32 || len(token) > 128 {
 		return nil, errors.New("segment socket: invalid remote fabric settings")
+	}
+	if _, _, err := segmentDialTarget(socketPath); err != nil {
+		return nil, fmt.Errorf("segment socket: remote fabric endpoint: %w", err)
 	}
 	return &SegmentFabric{
 		identity:       segmentID,
@@ -560,8 +599,12 @@ type SegmentSocketPort struct {
 // segment broker. VLAN and other port policy are selected by the broker's
 // authorization record, not by this client.
 func DialSegmentSocket(ctx context.Context, socketPath, segmentID, identity string, token []byte, queueDepth int) (*SegmentSocketPort, error) {
-	if ctx == nil || !filepath.IsAbs(socketPath) || len(socketPath) >= 104 || segmentID == "" || len(segmentID) > 128 || identity == "" || len(identity) > 128 || len(token) < 32 || len(token) > 128 {
+	if ctx == nil || segmentID == "" || len(segmentID) > 128 || identity == "" || len(identity) > 128 || len(token) < 32 || len(token) > 128 {
 		return nil, errors.New("segment socket: invalid dial parameters")
+	}
+	network, address, err := segmentDialTarget(socketPath)
+	if err != nil {
+		return nil, err
 	}
 	if queueDepth == 0 {
 		queueDepth = defaultSegmentQueue
@@ -570,7 +613,7 @@ func DialSegmentSocket(ctx context.Context, socketPath, segmentID, identity stri
 		return nil, fmt.Errorf("segment socket: queue depth must be 1..%d", maxSegmentQueue)
 	}
 	dialer := net.Dialer{Timeout: segmentSocketHandshakeLimit}
-	conn, err := dialer.DialContext(ctx, "unix", socketPath)
+	conn, err := dialer.DialContext(ctx, network, address)
 	if err != nil {
 		return nil, fmt.Errorf("segment socket: dial: %w", err)
 	}
@@ -603,6 +646,21 @@ func DialSegmentSocket(ctx context.Context, socketPath, segmentID, identity stri
 		close(port.in)
 	}()
 	return port, nil
+}
+
+func segmentDialTarget(endpoint string) (network, address string, err error) {
+	if strings.HasPrefix(endpoint, "tcp://") {
+		address = strings.TrimPrefix(endpoint, "tcp://")
+		parsed, parseErr := netip.ParseAddrPort(address)
+		if parseErr != nil || (!parsed.Addr().IsPrivate() && !parsed.Addr().IsLoopback()) || parsed.Port() == 0 {
+			return "", "", errors.New("segment socket: remote TCP endpoint must use a private or loopback IP and non-zero port")
+		}
+		return "tcp", parsed.String(), nil
+	}
+	if !filepath.IsAbs(endpoint) || len(endpoint) >= 104 {
+		return "", "", errors.New("segment socket: Unix endpoint must be absolute and shorter than 104 bytes")
+	}
+	return "unix", endpoint, nil
 }
 
 func (p *SegmentSocketPort) ID() bond.PortID {

@@ -280,7 +280,7 @@ func openGateway(c *L2Config, fabric *SegmentFabric) (*l2Edge, error) {
 	for _, h := range b.Hosts {
 		mac, _ := net.ParseMAC(h.MAC)
 		ip, _ := netip.ParseAddr(h.IP)
-		cfg.Hosts = append(cfg.Hosts, l2gw.Host{MAC: mac, IP: ip, Name: h.Name})
+		cfg.Hosts = append(cfg.Hosts, l2gw.Host{MAC: mac, IP: ip, Name: h.Name, ClientDHCP: h.ClientDHCP})
 	}
 	for _, h := range b.Hosts6 {
 		clientID, _ := hex.DecodeString(h.ClientIDHex)
@@ -480,7 +480,7 @@ func policyFor(b *L2Bridge) (l2gw.Policy, error) {
 		if err != nil {
 			return p, err
 		}
-		p.Hosts = append(p.Hosts, l2gw.Host{MAC: mac, IP: ip, Name: h.Name})
+		p.Hosts = append(p.Hosts, l2gw.Host{MAC: mac, IP: ip, Name: h.Name, ClientDHCP: h.ClientDHCP})
 	}
 	rule := func(r L2DeviceRule) (l2gw.DeviceRule, error) {
 		out := l2gw.DeviceRule{Deny: r.Deny, AllowPrivate: r.AllowPrivate, MaxFlows: r.MaxFlows}
