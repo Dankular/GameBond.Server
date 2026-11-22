@@ -63,6 +63,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/plan", s.auth(s.getPlan))
 	mux.HandleFunc("POST /v1/primary", s.auth(s.setPrimary))
 	mux.HandleFunc("GET /v1/exits/{id}/health", s.auth(s.health))
+	mux.HandleFunc("GET /v1/exits/{id}/config", s.auth(s.renderedConfig))
 	mux.HandleFunc("GET /v1/history", s.auth(s.getHistory))
 	return mux
 }
@@ -187,4 +188,28 @@ func (s *Server) getHistory(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	reply(w, 200, s.history)
+}
+
+// renderedConfig returns the config an exit would run if ?primary=<id> were the primary, for operators who
+// push configs themselves instead of through an applier. It never changes state.
+func (s *Server) renderedConfig(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.topology
+	if p := r.URL.Query().Get("primary"); p != "" {
+		next.Primary = p
+		next.Revision = max(s.topology.Revision+1, time.Now().UnixMilli())
+	}
+	plan, err := Render(next)
+	if err != nil {
+		reply(w, 422, map[string]string{"error": err.Error()})
+		return
+	}
+	config, ok := plan.Configs[r.PathValue("id")]
+	if !ok {
+		reply(w, 404, map[string]string{"error": "unknown exit"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(config)
 }
