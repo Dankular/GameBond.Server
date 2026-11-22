@@ -1,0 +1,101 @@
+package controlplane
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+// Target says where one exit runs and how to reload it.
+type Target struct {
+	// SSH is the ssh destination ("root@host"); empty means the exit runs on this host.
+	SSH string `json:"ssh,omitempty"`
+	// SSHArgs are extra ssh arguments (identity file, host key options).
+	SSHArgs    []string `json:"ssh_args,omitempty"`
+	ConfigPath string   `json:"config_path"`
+	Container  string   `json:"container"`
+}
+
+// DockerApplier writes a config atomically (keeping a timestamped backup) and sends the exit container SIGHUP,
+// which makes the edge validate the config, push new provisioning to clients, and restart itself on a role change.
+type DockerApplier struct {
+	Targets map[string]Target
+	Timeout time.Duration
+}
+
+func (a *DockerApplier) target(id string) (Target, error) {
+	t, ok := a.Targets[id]
+	if !ok || t.ConfigPath == "" || t.Container == "" {
+		return t, fmt.Errorf("no target configured for exit %q", id)
+	}
+	return t, nil
+}
+
+func (a *DockerApplier) run(t Target, stdin []byte, script string) ([]byte, error) {
+	timeout := a.Timeout
+	if timeout == 0 {
+		timeout = 45 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var cmd *exec.Cmd
+	if t.SSH == "" {
+		cmd = exec.CommandContext(ctx, "sh", "-c", script)
+	} else {
+		args := append(append([]string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=10"}, t.SSHArgs...), t.SSH, script)
+		cmd = exec.CommandContext(ctx, "ssh", args...)
+	}
+	cmd.Stdin = bytes.NewReader(stdin)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(errb.String()))
+	}
+	return out.Bytes(), nil
+}
+
+func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// Apply installs the config and signals the container. The previous file is kept as <path>.bak-<unix>.
+func (a *DockerApplier) Apply(id string, config []byte) error {
+	t, err := a.target(id)
+	if err != nil {
+		return err
+	}
+	stamp := time.Now().Unix()
+	install := fmt.Sprintf("set -e; p=%s; cp -p \"$p\" \"$p.bak-%d\"; cat > \"$p.new\"; chmod --reference=\"$p\" \"$p.new\"; mv \"$p.new\" \"$p\"",
+		quote(t.ConfigPath), stamp)
+	if _, err := a.run(t, config, install); err != nil {
+		return fmt.Errorf("install config: %w", err)
+	}
+	if _, err := a.run(t, nil, "docker kill -s HUP "+quote(t.Container)); err != nil {
+		return fmt.Errorf("signal %s: %w", t.Container, err)
+	}
+	return nil
+}
+
+// Health returns the exit's last stats line plus container state.
+func (a *DockerApplier) Health(id string) (map[string]any, error) {
+	t, err := a.target(id)
+	if err != nil {
+		return nil, err
+	}
+	state, err := a.run(t, nil, "docker inspect -f '{{.State.Status}} {{.State.Health.Status}} {{.RestartCount}}' "+quote(t.Container))
+	if err != nil {
+		return nil, err
+	}
+	logs, err := a.run(t, nil, "docker logs --tail 1 "+quote(t.Container)+" 2>&1")
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]any{"container": strings.TrimSpace(string(state))}
+	var stats map[string]any
+	if json.Unmarshal(bytes.TrimSpace(logs), &stats) == nil {
+		result["stats"] = stats
+	}
+	return result, nil
+}

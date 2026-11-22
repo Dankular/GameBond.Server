@@ -1,0 +1,190 @@
+package controlplane
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"sync"
+	"time"
+)
+
+// Applier pushes one exit's rendered config to its host and reloads it. It is the only side-effecting step.
+type Applier interface {
+	Apply(exitID string, config []byte) error
+	Health(exitID string) (map[string]any, error)
+}
+
+// Server is the control-plane HTTP API. Every mutating call renders and validates a full plan first; nothing is
+// applied unless the request sets apply=true and an applier is configured.
+type Server struct {
+	mu       sync.Mutex
+	topology Topology
+	path     string
+	token    []byte
+	applier  Applier
+	history  []Event
+}
+
+// Event records one plan or apply for the audit trail.
+type Event struct {
+	At       time.Time `json:"at"`
+	Action   string    `json:"action"`
+	Primary  string    `json:"primary"`
+	Revision int64     `json:"revision"`
+	Applied  bool      `json:"applied"`
+	Error    string    `json:"error,omitempty"`
+}
+
+// NewServer loads the topology file. token must be at least 24 bytes; applier may be nil for a plan-only server.
+func NewServer(topologyPath string, token []byte, applier Applier) (*Server, error) {
+	if len(token) < 24 {
+		return nil, errors.New("api token must be at least 24 bytes")
+	}
+	s := &Server{path: topologyPath, token: token, applier: applier}
+	data, err := os.ReadFile(topologyPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, &s.topology); err != nil {
+		return nil, err
+	}
+	if _, err := Render(s.topology); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Handler returns the API routes.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/topology", s.auth(s.getTopology))
+	mux.HandleFunc("GET /v1/plan", s.auth(s.getPlan))
+	mux.HandleFunc("POST /v1/primary", s.auth(s.setPrimary))
+	mux.HandleFunc("GET /v1/exits/{id}/health", s.auth(s.health))
+	mux.HandleFunc("GET /v1/history", s.auth(s.getHistory))
+	return mux
+}
+
+func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		got := []byte(r.Header.Get("Authorization"))
+		if subtle.ConstantTimeCompare(got, append([]byte("Bearer "), s.token...)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func reply(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// redacted strips the exit base configs, which carry key paths and peers, from API output.
+func (s *Server) redacted() Topology {
+	t := s.topology
+	t.Exits = append([]Exit(nil), t.Exits...)
+	for i := range t.Exits {
+		t.Exits[i].Base = nil
+	}
+	return t
+}
+
+func (s *Server) getTopology(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reply(w, 200, s.redacted())
+}
+
+func (s *Server) getPlan(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	plan, err := Render(s.topology)
+	if err != nil {
+		reply(w, 422, map[string]string{"error": err.Error()})
+		return
+	}
+	reply(w, 200, map[string]any{"primary": plan.Primary, "revision": plan.Revision, "changes": plan.Changes})
+}
+
+type primaryRequest struct {
+	Primary string `json:"primary"`
+	Apply   bool   `json:"apply"`
+}
+
+func (s *Server) setPrimary(w http.ResponseWriter, r *http.Request) {
+	var req primaryRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		reply(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.topology
+	next.Primary = req.Primary
+	next.Revision = max(s.topology.Revision+1, time.Now().UnixMilli())
+	plan, err := Render(next)
+	event := Event{At: time.Now().UTC(), Action: "set-primary", Primary: req.Primary, Revision: next.Revision}
+	if err != nil {
+		event.Error = err.Error()
+		s.history = append(s.history, event)
+		reply(w, 422, map[string]string{"error": err.Error()})
+		return
+	}
+	if !req.Apply {
+		s.history = append(s.history, event)
+		reply(w, 200, map[string]any{"applied": false, "primary": plan.Primary, "revision": plan.Revision, "changes": plan.Changes})
+		return
+	}
+	if s.applier == nil {
+		reply(w, 409, map[string]string{"error": "this control plane has no applier configured"})
+		return
+	}
+	// Passthrough exits first so they are attached to the new primary's broker before it takes over; the
+	// new primary last. Stop on the first failure and leave the stored topology unchanged.
+	order := make([]string, 0, len(next.Exits))
+	for _, exit := range next.Exits {
+		if exit.ID != next.Primary {
+			order = append(order, exit.ID)
+		}
+	}
+	order = append(order, next.Primary)
+	for _, id := range order {
+		if err := s.applier.Apply(id, plan.Configs[id]); err != nil {
+			event.Error = id + ": " + err.Error()
+			s.history = append(s.history, event)
+			reply(w, 502, map[string]any{"error": event.Error, "note": "topology not updated; exits applied before the failure keep the new config"})
+			return
+		}
+	}
+	s.topology = next
+	if data, err := json.MarshalIndent(next, "", "  "); err == nil {
+		_ = os.WriteFile(s.path, data, 0o600)
+	}
+	event.Applied = true
+	s.history = append(s.history, event)
+	reply(w, 200, map[string]any{"applied": true, "primary": plan.Primary, "revision": plan.Revision, "order": order})
+}
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	if s.applier == nil {
+		reply(w, 409, map[string]string{"error": "no applier configured"})
+		return
+	}
+	stats, err := s.applier.Health(r.PathValue("id"))
+	if err != nil {
+		reply(w, 502, map[string]string{"error": err.Error()})
+		return
+	}
+	reply(w, 200, stats)
+}
+
+func (s *Server) getHistory(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reply(w, 200, s.history)
+}

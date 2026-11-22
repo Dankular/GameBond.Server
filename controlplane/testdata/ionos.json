@@ -1,0 +1,156 @@
+{
+  "role": "server",
+  "bind": [
+    [
+      "0.0.0.0",
+      4433
+    ]
+  ],
+  "session": "00112233445566778899aabbccddeeff",
+  "client_tunnel_ip": "10.77.0.2",
+  "tun_name": "gamebond0",
+  "mtu": 1280,
+  "redundant_mode": false,
+  "direct_priority": true,
+  "bulk_rate_mbps": 0,
+  "game_udp_ports": [
+    3074,
+    3075
+  ],
+  "queues": {
+    "46": {
+      "priority": true,
+      "replicate": true,
+      "max_age_ms": 20,
+      "capacity": 128,
+      "retransmissions": 0
+    },
+    "0": {
+      "priority": false,
+      "replicate": false,
+      "max_age_ms": 400,
+      "capacity": 256,
+      "retransmissions": 0
+    }
+  },
+  "bonding_mode": true,
+  "bonding_initial_rate_mbps": 10,
+  "bonding_max_rate_mbps": 100,
+  "reorder_timeout_ms": 30,
+  "lan_tunnel_ips": [
+    "10.77.0.3",
+    "10.77.0.4",
+    "10.77.0.5",
+    "10.77.0.6"
+  ],
+  "failover_replay": true,
+  "loss_tracking": true,
+  "delay_control": true,
+  "l2": {
+    "enabled": true,
+    "segment_id": "home-lan",
+    "bridge": {
+      "address": "10.78.0.1/24",
+      "dhcp_start": "10.78.0.100",
+      "dhcp_end": "10.78.0.249",
+      "dns": null,
+      "hosts": [
+        {
+          "mac": "c0:15:1b:b2:80:ac",
+          "ip": "10.78.0.10",
+          "name": "PS5",
+          "client_dhcp": true
+        },
+        {
+          "mac": "1c:61:b4:39:88:e8",
+          "ip": "10.78.0.11",
+          "name": "Archer",
+          "client_dhcp": true
+        },
+        {
+          "mac": "9e:b8:14:e2:7d:98",
+          "ip": "10.78.0.12",
+          "name": "Laptop"
+        }
+      ]
+    },
+    "segment_listen_address": "10.79.0.1:49872",
+    "segment_members_file": "/run/secrets/gamebond-backbone/segment-members.json"
+  },
+  "exit_backbone": {
+    "router_id": "10.79.255.1",
+    "local_as": 4200019401,
+    "recovery_hold_down_ms": 3000,
+    "peers": [
+      {
+        "id": "apps",
+        "interface": "gb-hz0",
+        "address": "10.79.0.1/30",
+        "peer_address": "10.79.0.2",
+        "listen_port": 51820,
+        "private_key_file": "/run/secrets/gamebond-backbone/gb-hz0.key",
+        "public_key": "y2iD7QMNJJv2XRcS38Nadyf/qUtz10Er7OLWKV7c4IA=",
+        "endpoint": "138.199.201.16:51820",
+        "allowed_ips": [
+          "10.79.0.2/32",
+          "10.79.0.8/30"
+        ],
+        "persistent_keepalive_seconds": 25,
+        "remote_as": 4200013801,
+        "import_prefixes": [
+          "10.79.0.8/30"
+        ],
+        "export_prefixes": [
+          "10.79.0.0/30",
+          "10.79.0.4/30"
+        ]
+      },
+      {
+        "id": "sw01",
+        "interface": "gb-hz0",
+        "address": "10.79.0.5/30",
+        "peer_address": "10.79.0.6",
+        "listen_port": 51820,
+        "private_key_file": "/run/secrets/gamebond-backbone/gb-hz0.key",
+        "public_key": "tlmFOVpBMU7gqG7o4XNDj5E+mOyEYzNlyRY3lAvjXlM=",
+        "endpoint": "195.154.119.136:51820",
+        "allowed_ips": [
+          "10.79.0.6/32"
+        ],
+        "persistent_keepalive_seconds": 25,
+        "remote_as": 4200019501,
+        "import_prefixes": [],
+        "export_prefixes": [
+          "10.79.0.0/30",
+          "10.79.0.4/30"
+        ]
+      }
+    ]
+  },
+  "provisioning": {
+    "revision": 1794976499258,
+    "topology_id": "home",
+    "segment_id": "home-lan",
+    "exit_id": "ionos-exit",
+    "mode": "primary",
+    "link": {
+      "client_address": "10.78.0.2/24",
+      "exit_address": "10.78.0.1",
+      "mtu": 1400
+    },
+    "gateway_address": "10.78.0.1",
+    "dhcp_authority_id": "ionos-exit",
+    "client_hosts": [
+      {
+        "mac": "c0:15:1b:b2:80:ac",
+        "ip": "10.78.0.10",
+        "name": "PS5"
+      },
+      {
+        "mac": "1c:61:b4:39:88:e8",
+        "ip": "10.78.0.11",
+        "name": "Archer"
+      }
+    ]
+  }
+}
