@@ -40,6 +40,10 @@ type Topology struct {
 	// MembersFile is the broker's member list path on the primary; TokenFile is a member's own token path.
 	MembersFile string `json:"members_file"`
 	TokenFile   string `json:"token_file"`
+	// Shared holds top-level server settings every exit must run identically (transport tuning such as rates,
+	// reorder timeout, flow pinning). Failover state only restores on a standby whose options hash matches, so
+	// divergent tuning silently disables replication; the controller enforces one value for all exits.
+	Shared map[string]any `json:"shared,omitempty"`
 	// Revision must increase on every change; it becomes the provisioning revision clients order updates by.
 	Revision int64  `json:"revision"`
 	Exits    []Exit `json:"exits"`
@@ -143,6 +147,14 @@ func (t Topology) apply(config map[string]any, exit Exit, primary *Exit) []strin
 			changes = append(changes, "remove "+key)
 			delete(m, key)
 		}
+	}
+	keys := make([]string, 0, len(t.Shared))
+	for key := range t.Shared {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		set(config, key, t.Shared[key])
 	}
 	set(l2, "enabled", true)
 	set(l2, "segment_id", t.SegmentID)

@@ -94,3 +94,18 @@ func TestRenderRejectsBadTopology(t *testing.T) {
 		t.Fatal("zero revision accepted")
 	}
 }
+
+func TestSharedSettingsAreEnforcedOnEveryExit(t *testing.T) {
+	x := fixture(t, "apps-exit")
+	x.Shared = map[string]any{"bonding_max_rate_mbps": 300, "reorder_timeout_ms": 15, "flow_pinning": true}
+	plan, err := Render(x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, c := range plan.Configs {
+		m := decode(t, c)
+		if m["bonding_max_rate_mbps"] != float64(300) || m["reorder_timeout_ms"] != float64(15) || m["flow_pinning"] != true {
+			t.Fatalf("%s did not get the shared tuning: %v", id, m["bonding_max_rate_mbps"])
+		}
+	}
+}
