@@ -125,25 +125,28 @@ func (s *Server) setPrimary(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	code, body := s.promote(req.Primary, req.Apply, "set-primary")
+	reply(w, code, body)
+}
+
+// promote renders and (when apply is set) pushes a topology with the given primary. The caller holds s.mu.
+func (s *Server) promote(primary string, apply bool, action string) (int, map[string]any) {
 	next := s.topology
-	next.Primary = req.Primary
+	next.Primary = primary
 	next.Revision = max(s.topology.Revision+1, time.Now().UnixMilli())
 	plan, err := Render(next)
-	event := Event{At: time.Now().UTC(), Action: "set-primary", Primary: req.Primary, Revision: next.Revision}
+	event := Event{At: time.Now().UTC(), Action: action, Primary: primary, Revision: next.Revision}
 	if err != nil {
 		event.Error = err.Error()
 		s.history = append(s.history, event)
-		reply(w, 422, map[string]string{"error": err.Error()})
-		return
+		return 422, map[string]any{"error": err.Error()}
 	}
-	if !req.Apply {
+	if !apply {
 		s.history = append(s.history, event)
-		reply(w, 200, map[string]any{"applied": false, "primary": plan.Primary, "revision": plan.Revision, "changes": plan.Changes})
-		return
+		return 200, map[string]any{"applied": false, "primary": plan.Primary, "revision": plan.Revision, "changes": plan.Changes}
 	}
 	if s.applier == nil {
-		reply(w, 409, map[string]string{"error": "this control plane has no applier configured"})
-		return
+		return 409, map[string]any{"error": "this control plane has no applier configured"}
 	}
 	// Passthrough exits first so they are attached to the new primary's broker before it takes over; the
 	// new primary last. Stop on the first failure and leave the stored topology unchanged.
@@ -158,8 +161,7 @@ func (s *Server) setPrimary(w http.ResponseWriter, r *http.Request) {
 		if err := s.applier.Apply(id, plan.Configs[id]); err != nil {
 			event.Error = id + ": " + err.Error()
 			s.history = append(s.history, event)
-			reply(w, 502, map[string]any{"error": event.Error, "note": "topology not updated; exits applied before the failure keep the new config"})
-			return
+			return 502, map[string]any{"error": event.Error, "note": "topology not updated; exits applied before the failure keep the new config"}
 		}
 	}
 	s.topology = next
@@ -168,7 +170,7 @@ func (s *Server) setPrimary(w http.ResponseWriter, r *http.Request) {
 	}
 	event.Applied = true
 	s.history = append(s.history, event)
-	reply(w, 200, map[string]any{"applied": true, "primary": plan.Primary, "revision": plan.Revision, "order": order})
+	return 200, map[string]any{"applied": true, "primary": plan.Primary, "revision": plan.Revision, "order": order}
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {

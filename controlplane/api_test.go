@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const goodToken = "0123456789abcdef01234567"
@@ -75,5 +76,54 @@ func TestSetPrimaryAppliesPassthroughBeforePrimary(t *testing.T) {
 	}
 	if w := call(h, "POST", "/v1/primary", `{"primary":"ghost","apply":true}`, goodToken); w.Code != 422 {
 		t.Fatalf("unknown primary: %d", w.Code)
+	}
+}
+
+type scriptedApplier struct {
+	fakeApplier
+	state map[string]string
+}
+
+func (a *scriptedApplier) Health(id string) (map[string]any, error) {
+	return map[string]any{"container": a.state[id]}, nil
+}
+
+func TestWatchdogPromotesStandbyOnlyAfterRepeatedFailuresAndNotTwice(t *testing.T) {
+	a := &scriptedApplier{state: map[string]string{"ionos-exit": "exited", "apps-exit": "running healthy 0"}}
+	s, _ := newTestServer(t, a)
+	cfg := WatchdogConfig{Interval: time.Second, Failures: 3, Cooldown: time.Hour, Enforce: true}
+	var fails int
+	var last time.Time
+	now := time.Now()
+	for i, want := range []string{"primary unhealthy, waiting", "primary unhealthy, waiting", "promoted apps-exit"} {
+		if got := s.Check(cfg, &fails, &last, now); got != want {
+			t.Fatalf("check %d: got %q want %q", i, got, want)
+		}
+	}
+	if s.topology.Primary != "apps-exit" || len(a.applied) != 2 {
+		t.Fatalf("promotion not applied: %s %v", s.topology.Primary, a.applied)
+	}
+	// the new primary dies as well; cooldown must hold the line instead of flapping back
+	a.state["apps-exit"], a.state["ionos-exit"] = "exited", "running healthy 0"
+	for i := 0; i < 3; i++ {
+		s.Check(cfg, &fails, &last, now.Add(time.Minute))
+	}
+	if s.topology.Primary != "apps-exit" {
+		t.Fatal("watchdog flapped during cooldown")
+	}
+}
+
+func TestWatchdogDryRunDoesNothingAndNeedsHealthyStandby(t *testing.T) {
+	a := &scriptedApplier{state: map[string]string{"ionos-exit": "exited", "apps-exit": "exited"}}
+	s, _ := newTestServer(t, a)
+	cfg := WatchdogConfig{Interval: time.Second, Failures: 1, Cooldown: time.Hour}
+	var fails int
+	var last time.Time
+	if got := s.Check(cfg, &fails, &last, time.Now()); got != "primary unhealthy, no healthy standby" {
+		t.Fatalf("got %q", got)
+	}
+	a.state["apps-exit"] = "running healthy 0"
+	if got := s.Check(cfg, &fails, &last, time.Now()); got != "would promote apps-exit" || len(a.applied) != 0 || s.topology.Primary != "ionos-exit" {
+		t.Fatalf("dry run acted: %q %v", got, a.applied)
 	}
 }
