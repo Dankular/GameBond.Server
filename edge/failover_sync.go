@@ -42,14 +42,16 @@ type failoverStateSync struct {
 	active    map[netip.Addr]bool
 	lastState map[netip.Addr]peerStateRevision
 	incoming  chan bond.SessionFailoverState
-	mu        sync.Mutex
-	closed    bool
-	sent      atomic.Uint64
-	sentBytes atomic.Uint64
-	received  atomic.Uint64
-	applied   atomic.Uint64
-	rejected  atomic.Uint64
-	coalesced atomic.Uint64
+	// rejectReasons counts refused snapshots by cause (guarded by mu).
+	rejectReasons map[string]uint64
+	mu            sync.Mutex
+	closed        bool
+	sent          atomic.Uint64
+	sentBytes     atomic.Uint64
+	received      atomic.Uint64
+	applied       atomic.Uint64
+	rejected      atomic.Uint64
+	coalesced     atomic.Uint64
 }
 
 type peerStateRevision struct {
@@ -123,15 +125,32 @@ func (s *failoverStateSync) Applied() { s.applied.Add(1) }
 
 func (s *failoverStateSync) Rejected() { s.rejected.Add(1) }
 
+// RejectedFor counts a refused snapshot under the reason it was refused, so the stats say why a standby is cold.
+func (s *failoverStateSync) RejectedFor(reason string) {
+	s.rejected.Add(1)
+	s.mu.Lock()
+	if s.rejectReasons == nil {
+		s.rejectReasons = map[string]uint64{}
+	}
+	if len(s.rejectReasons) < 32 {
+		s.rejectReasons[reason]++
+	}
+	s.mu.Unlock()
+}
+
 func (s *failoverStateSync) Stats() map[string]any {
 	s.mu.Lock()
 	connected := len(s.active)
+	reasons := make(map[string]uint64, len(s.rejectReasons))
+	for reason, n := range s.rejectReasons {
+		reasons[reason] = n
+	}
 	s.mu.Unlock()
 	return map[string]any{
 		"state": "running", "peer_count": len(s.peers), "connected_peers": connected,
 		"snapshots_sent": s.sent.Load(), "payload_bytes_sent": s.sentBytes.Load(),
 		"snapshots_received": s.received.Load(), "snapshots_applied": s.applied.Load(),
-		"snapshots_rejected": s.rejected.Load(), "queued_snapshots_coalesced": s.coalesced.Load(),
+		"snapshots_rejected": s.rejected.Load(), "queued_snapshots_coalesced": s.coalesced.Load(), "reject_reasons": reasons,
 	}
 }
 

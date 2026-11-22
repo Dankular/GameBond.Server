@@ -662,7 +662,13 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 						stateReplicated = true
 						stateSync.Applied()
 					} else {
-						stateSync.Rejected()
+						reason := "serving"
+						if !exitServing(servedAt, now) {
+							if reason = engine.FailoverStateMismatch(state); reason == "" {
+								reason = "restore-" + restoreErr.Error()
+							}
+						}
+						stateSync.RejectedFor(reason)
 					}
 				default:
 					goto stateSyncDrained
