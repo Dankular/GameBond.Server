@@ -20,7 +20,7 @@ type Target struct {
 	Container  string   `json:"container"`
 }
 
-// DockerApplier writes a config atomically (keeping a timestamped backup) and sends the exit container SIGHUP,
+// DockerApplier writes a config in place (keeping a timestamped backup) and sends the exit container SIGHUP,
 // which makes the edge validate the config, push new provisioning to clients, and restart itself on a role change.
 type DockerApplier struct {
 	Targets map[string]Target
@@ -67,8 +67,8 @@ func (a *DockerApplier) Apply(id string, config []byte) error {
 		return err
 	}
 	stamp := time.Now().Unix()
-	install := fmt.Sprintf("set -e; p=%s; cp -p \"$p\" \"$p.bak-%d\"; cat > \"$p.new\"; chmod --reference=\"$p\" \"$p.new\"; mv \"$p.new\" \"$p\"",
-		quote(t.ConfigPath), stamp)
+	// Write in place: the config is a single-file bind mount, and a rename would leave the container on the old inode.
+	install := fmt.Sprintf("set -e; p=%s; cp -p \"$p\" \"$p.bak-%d\"; cat > \"$p\"", quote(t.ConfigPath), stamp)
 	if _, err := a.run(t, config, install); err != nil {
 		return fmt.Errorf("install config: %w", err)
 	}
