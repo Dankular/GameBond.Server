@@ -41,6 +41,7 @@ func run() (runErr error) {
 	configPath := flag.String("config", "/run/config/server.json", "validated server config")
 	keyPath := flag.String("key", "/run/secrets/gamebond.key", "read-only key file")
 	flag.Parse()
+	log.Printf("go memory limit %d bytes", edge.ApplyMemoryLimit())
 	var syslogExporter *edge.RemoteSyslog
 	syslogCollector := os.Getenv("GAMEBOND_SYSLOG_ADDR")
 	if syslogCollector != "" {

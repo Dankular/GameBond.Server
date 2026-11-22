@@ -531,8 +531,11 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 	events := make([]unix.EpollEvent, 4)
 	next := time.Now()
 	nextStateSync := next
-	var lastData bond.SessionStats
-	var lastDataAt time.Time
+	// lastData is the counter baseline taken at start: a standby must not mistake its own handshake and
+	// control traffic for client data. servedAt is the last time the client sent this exit user data;
+	// dataAt is the last time any counter moved (the snapshot cadence trigger).
+	lastData := engine.PacketStats()
+	var servedAt, dataAt time.Time
 	stateReplicated := false
 	var stateRevision uint64
 	reportAt := next.Add(time.Second)
@@ -644,7 +647,7 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 					// Once this exit has handled local user data, it is the new
 					// authority and must not be rolled back by a delayed old-exit copy.
 					var restoreErr error
-					if lastDataAt.IsZero() {
+					if !exitServing(servedAt, now) {
 						if state.Full {
 							restoreErr = engine.RestoreFailoverState(state)
 						} else {
@@ -654,7 +657,8 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 						restoreErr = bond.ErrRecoveryState
 					}
 					if restoreErr == nil {
-						lastData, lastDataAt = state.Stats, time.Time{}
+						// The restored counters become the baseline so the standby's own traffic is not "client data".
+						lastData = state.Stats
 						stateReplicated = true
 						stateSync.Applied()
 					} else {
@@ -666,14 +670,18 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 			}
 		stateSyncDrained:
 			packets := engine.PacketStats()
-			if packets.InboundPackets != lastData.InboundPackets || packets.OutboundPackets != lastData.OutboundPackets || packets.L2Frames != lastData.L2Frames {
+			if clientDataPackets(packets) != clientDataPackets(lastData) {
 				if stateReplicated {
 					engine.ActivateFailoverState()
 					stateReplicated = false
 				}
-				lastData, lastDataAt = packets, now
+				servedAt = now
 			}
-			if !lastDataAt.IsZero() && now.Sub(lastDataAt) <= 250*time.Millisecond && !now.Before(nextStateSync) {
+			if packets.InboundPackets != lastData.InboundPackets || packets.OutboundPackets != lastData.OutboundPackets || packets.L2Frames != lastData.L2Frames {
+				dataAt = now
+			}
+			lastData = packets
+			if exitServing(servedAt, now) && !dataAt.IsZero() && now.Sub(dataAt) <= 250*time.Millisecond && !now.Before(nextStateSync) {
 				stateRevision++
 				state, snapshotErr := engine.SnapshotFailoverState(now, stateRevision)
 				if snapshotErr == nil {
@@ -689,6 +697,7 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 			}
 			stats := engine.Stats(now)
 			stats["observed_at"] = now.UTC().Format(time.RFC3339Nano)
+			stats["runtime"] = RuntimeStats()
 			if stateSync != nil {
 				stats["failover_state_sync"] = stateSync.Stats()
 			}
