@@ -97,14 +97,13 @@ func (a *DockerApplier) Health(id string) (map[string]any, error) {
 	if probe == 0 {
 		probe = 8 * time.Second
 	}
-	state, err := a.runWithin(probe, t, nil, "docker inspect -f '{{.State.Status}} {{.State.Health.Status}} {{.RestartCount}}' "+quote(t.Container))
+	// One round trip: state, then the last stats line. Two ssh sessions per probe doubled the detection time.
+	c := quote(t.Container)
+	out, err := a.runWithin(probe, t, nil, "docker inspect -f '{{.State.Status}} {{.State.Health.Status}} {{.RestartCount}}' "+c+" && docker logs --tail 1 "+c+" 2>&1")
 	if err != nil {
 		return nil, err
 	}
-	logs, err := a.runWithin(probe, t, nil, "docker logs --tail 1 "+quote(t.Container)+" 2>&1")
-	if err != nil {
-		return nil, err
-	}
+	state, logs, _ := bytes.Cut(out, []byte{'\n'})
 	result := map[string]any{"container": strings.TrimSpace(string(state))}
 	var stats map[string]any
 	if json.Unmarshal(bytes.TrimSpace(logs), &stats) == nil {
