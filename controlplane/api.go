@@ -25,6 +25,12 @@ type Server struct {
 	token    []byte
 	applier  Applier
 	history  []Event
+	// stale holds exits whose rendered config could not be applied after a promotion (host down); the
+	// watchdog retries them so a returning old primary cannot come back believing it is still primary.
+	stale map[string]bool
+	// pausedUntil suspends the watchdog's automatic promotion (planned maintenance of the primary).
+	pausedUntil   time.Time
+	lastReconcile time.Time
 }
 
 // Event records one plan or apply for the audit trail.
@@ -65,6 +71,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/exits/{id}/health", s.auth(s.health))
 	mux.HandleFunc("GET /v1/exits/{id}/config", s.auth(s.renderedConfig))
 	mux.HandleFunc("GET /v1/history", s.auth(s.getHistory))
+	mux.HandleFunc("POST /v1/watchdog/pause", s.auth(s.pauseWatchdog))
 	return mux
 }
 
@@ -125,12 +132,14 @@ func (s *Server) setPrimary(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	code, body := s.promote(req.Primary, req.Apply, "set-primary")
+	code, body := s.promote(req.Primary, req.Apply, "set-primary", false)
 	reply(w, code, body)
 }
 
 // promote renders and (when apply is set) pushes a topology with the given primary. The caller holds s.mu.
-func (s *Server) promote(primary string, apply bool, action string) (int, map[string]any) {
+// primaryFirst applies the new primary before the others: used when the old primary is dead, so the takeover
+// does not wait on a host that cannot answer; a failure on the others is then not fatal and is retried later.
+func (s *Server) promote(primary string, apply bool, action string, primaryFirst bool) (int, map[string]any) {
 	next := s.topology
 	next.Primary = primary
 	next.Revision = max(s.topology.Revision+1, time.Now().UnixMilli())
@@ -148,17 +157,28 @@ func (s *Server) promote(primary string, apply bool, action string) (int, map[st
 	if s.applier == nil {
 		return 409, map[string]any{"error": "this control plane has no applier configured"}
 	}
-	// Passthrough exits first so they are attached to the new primary's broker before it takes over; the
-	// new primary last. Stop on the first failure and leave the stored topology unchanged.
+	// Normally passthrough exits go first so they are attached to the new primary's broker before it takes
+	// over, and the new primary last. Stop on the first failure and leave the stored topology unchanged.
 	order := make([]string, 0, len(next.Exits))
 	for _, exit := range next.Exits {
 		if exit.ID != next.Primary {
 			order = append(order, exit.ID)
 		}
 	}
-	order = append(order, next.Primary)
+	if primaryFirst {
+		order = append([]string{next.Primary}, order...)
+	} else {
+		order = append(order, next.Primary)
+	}
 	for _, id := range order {
 		if err := s.applier.Apply(id, plan.Configs[id]); err != nil {
+			if primaryFirst && id != next.Primary {
+				if s.stale == nil {
+					s.stale = map[string]bool{}
+				}
+				s.stale[id] = true
+				continue
+			}
 			event.Error = id + ": " + err.Error()
 			s.history = append(s.history, event)
 			return 502, map[string]any{"error": event.Error, "note": "topology not updated; exits applied before the failure keep the new config"}
@@ -184,6 +204,23 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply(w, 200, stats)
+}
+
+type pauseRequest struct {
+	Seconds int `json:"seconds"`
+}
+
+// pauseWatchdog suspends automatic promotion for up to 30 minutes (0 resumes it).
+func (s *Server) pauseWatchdog(w http.ResponseWriter, r *http.Request) {
+	var req pauseRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil || req.Seconds < 0 || req.Seconds > 1800 {
+		reply(w, 400, map[string]string{"error": "seconds must be 0..1800"})
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pausedUntil = time.Now().Add(time.Duration(req.Seconds) * time.Second)
+	reply(w, 200, map[string]any{"paused_until": s.pausedUntil})
 }
 
 func (s *Server) getHistory(w http.ResponseWriter, r *http.Request) {

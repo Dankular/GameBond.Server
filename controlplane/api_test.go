@@ -127,3 +127,54 @@ func TestWatchdogDryRunDoesNothingAndNeedsHealthyStandby(t *testing.T) {
 		t.Fatalf("dry run acted: %q %v", got, a.applied)
 	}
 }
+
+type deadHostApplier struct {
+	scriptedApplier
+	dead map[string]bool
+}
+
+func (a *deadHostApplier) Apply(id string, c []byte) error {
+	if a.dead[id] {
+		return os.ErrDeadlineExceeded
+	}
+	return a.scriptedApplier.Apply(id, c)
+}
+
+func TestWatchdogPromotesFirstAndRetriesTheDeadHostLater(t *testing.T) {
+	a := &deadHostApplier{scriptedApplier: scriptedApplier{state: map[string]string{"ionos-exit": "exited", "apps-exit": "running healthy 0"}}, dead: map[string]bool{"ionos-exit": true}}
+	s, _ := newTestServer(t, a)
+	cfg := WatchdogConfig{Interval: time.Second, Failures: 1, Cooldown: time.Hour, Enforce: true}
+	var fails int
+	var last time.Time
+	now := time.Now()
+	if got := s.Check(cfg, &fails, &last, now); got != "promoted apps-exit" {
+		t.Fatalf("a dead old primary host must not block the takeover: %q", got)
+	}
+	if len(a.applied) != 1 || a.applied[0] != "apps-exit" || s.topology.Primary != "apps-exit" || !s.stale["ionos-exit"] {
+		t.Fatalf("new primary should be applied first and the dead host left stale: %v %v", a.applied, s.stale)
+	}
+	// the host comes back: the next reconcile pass applies the passthrough config
+	a.dead["ionos-exit"] = false
+	a.state["ionos-exit"] = "running healthy 0"
+	s.Check(cfg, &fails, &last, now.Add(30*time.Second))
+	if s.stale["ionos-exit"] || len(a.applied) != 2 || a.applied[1] != "ionos-exit" {
+		t.Fatalf("stale exit not reconciled: %v %v", a.applied, s.stale)
+	}
+}
+
+func TestWatchdogPauseHoldsPromotion(t *testing.T) {
+	a := &scriptedApplier{state: map[string]string{"ionos-exit": "exited", "apps-exit": "running healthy 0"}}
+	s, h := newTestServer(t, a)
+	if w := call(h, "POST", "/v1/watchdog/pause", `{"seconds":60}`, goodToken); w.Code != 200 {
+		t.Fatalf("pause: %d %s", w.Code, w.Body.String())
+	}
+	if w := call(h, "POST", "/v1/watchdog/pause", `{"seconds":99999}`, goodToken); w.Code != 400 {
+		t.Fatalf("unbounded pause accepted: %d", w.Code)
+	}
+	cfg := WatchdogConfig{Interval: time.Second, Failures: 1, Cooldown: time.Hour, Enforce: true}
+	var fails int
+	var last time.Time
+	if got := s.Check(cfg, &fails, &last, time.Now()); got != "paused" || s.topology.Primary != "ionos-exit" {
+		t.Fatalf("watchdog acted while paused: %q", got)
+	}
+}

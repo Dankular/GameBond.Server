@@ -74,7 +74,7 @@ func (a *DockerApplier) Apply(id string, config []byte) error {
 	}
 	// A role change makes the edge exit; docker does not restart a container stopped by `docker kill`, so start it
 	// again after a pause (a no-op when the container kept running for an in-place reload).
-	if _, err := a.run(t, nil, "docker kill -s HUP "+quote(t.Container)+"; sleep 8; docker start "+quote(t.Container)+" >/dev/null"); err != nil {
+	if _, err := a.run(t, nil, "docker kill -s HUP "+quote(t.Container)+"; i=0; while [ \"$(docker inspect -f '{{.State.Running}}' "+quote(t.Container)+")\" = true ] && [ $i -lt 24 ]; do sleep 0.25; i=$((i+1)); done; docker start "+quote(t.Container)+" >/dev/null"); err != nil {
 		return fmt.Errorf("signal %s: %w", t.Container, err)
 	}
 	return nil
