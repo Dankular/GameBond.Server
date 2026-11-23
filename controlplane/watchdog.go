@@ -35,6 +35,7 @@ func healthy(stats map[string]any, err error) bool {
 
 // Check runs one watchdog pass and returns what it decided. It is exported for tests; Run calls it on a ticker.
 func (s *Server) Check(cfg WatchdogConfig, fails *int, lastPromotion *time.Time, now time.Time) string {
+	s.reload()
 	s.mu.Lock()
 	primary := s.topology.Primary
 	exits := append([]Exit(nil), s.topology.Exits...)

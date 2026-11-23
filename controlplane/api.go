@@ -16,6 +16,11 @@ type Applier interface {
 	Health(exitID string) (map[string]any, error)
 }
 
+// TopologyPublisher is implemented by appliers that can copy the topology file to the exits' hosts.
+type TopologyPublisher interface {
+	PublishTopology(exitID string, data []byte) error
+}
+
 // Server is the control-plane HTTP API. Every mutating call renders and validates a full plan first; nothing is
 // applied unless the request sets apply=true and an applier is configured.
 type Server struct {
@@ -32,6 +37,7 @@ type Server struct {
 	pausedUntil   time.Time
 	lastReconcile time.Time
 	started       time.Time
+	loadedMod     time.Time
 }
 
 // Event records one plan or apply for the audit trail.
@@ -188,6 +194,21 @@ func (s *Server) promote(primary string, apply bool, action string, primaryFirst
 	s.topology = next
 	if data, err := json.MarshalIndent(next, "", "  "); err == nil {
 		_ = os.WriteFile(s.path, data, 0o600)
+		if fi, err := os.Stat(s.path); err == nil {
+			s.loadedMod = fi.ModTime()
+		}
+		// Tell the control plane on every other host who is primary now; a host that cannot be reached is
+		// retried by reconcile, together with its config.
+		if pub, ok := s.applier.(TopologyPublisher); ok {
+			for _, exit := range next.Exits {
+				if err := pub.PublishTopology(exit.ID, data); err != nil {
+					if s.stale == nil {
+						s.stale = map[string]bool{}
+					}
+					s.stale[exit.ID] = true
+				}
+			}
+		}
 	}
 	event.Applied = true
 	s.history = append(s.history, event)
@@ -252,4 +273,32 @@ func (s *Server) renderedConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(config)
+}
+
+// reload adopts a newer topology file written by a peer control plane (see PublishTopology). Only a higher
+// revision is adopted, so a stale file can never move the primary backwards. The caller must not hold s.mu.
+func (s *Server) reload() {
+	fi, err := os.Stat(s.path)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !fi.ModTime().After(s.loadedMod) {
+		return
+	}
+	s.loadedMod = fi.ModTime()
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		return
+	}
+	var t Topology
+	if json.Unmarshal(data, &t) != nil || t.Revision <= s.topology.Revision {
+		return
+	}
+	if _, err := Render(t); err != nil {
+		return
+	}
+	s.topology = t
+	s.history = append(s.history, Event{At: time.Now().UTC(), Action: "adopt-peer-topology", Primary: t.Primary, Revision: t.Revision, Applied: true})
 }

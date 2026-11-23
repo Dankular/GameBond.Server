@@ -198,3 +198,49 @@ func TestWatchdogStartupGraceAndSelfOnly(t *testing.T) {
 		t.Fatalf("self exit not promoted: %q", got)
 	}
 }
+
+type publishingApplier struct {
+	scriptedApplier
+	published map[string][]byte
+}
+
+func (a *publishingApplier) PublishTopology(id string, data []byte) error {
+	if a.published == nil {
+		a.published = map[string][]byte{}
+	}
+	a.published[id] = data
+	return nil
+}
+
+func TestPromotionPublishesTopologyAndPeerRevisionIsAdopted(t *testing.T) {
+	a := &publishingApplier{scriptedApplier: scriptedApplier{state: map[string]string{"ionos-exit": "running healthy 0", "apps-exit": "running healthy 0"}}}
+	s, h := newTestServer(t, a)
+	if w := call(h, "POST", "/v1/primary", `{"primary":"apps-exit","apply":true}`, goodToken); w.Code != 200 {
+		t.Fatalf("promote: %d %s", w.Code, w.Body.String())
+	}
+	if len(a.published) != 2 || !strings.Contains(string(a.published["ionos-exit"]), `"primary": "apps-exit"`) {
+		t.Fatalf("topology not published to every exit: %v", a.published)
+	}
+	// a peer promotes ionos-exit with a higher revision and writes our file: we adopt it
+	peer := s.topology
+	peer.Primary, peer.Revision = "ionos-exit", s.topology.Revision+10
+	data, _ := json.Marshal(peer)
+	time.Sleep(20 * time.Millisecond)
+	if err := os.WriteFile(s.path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.reload()
+	if s.topology.Primary != "ionos-exit" {
+		t.Fatalf("newer peer topology not adopted: %s", s.topology.Primary)
+	}
+	// an older file never moves the primary backwards
+	old := peer
+	old.Primary, old.Revision = "apps-exit", peer.Revision-5
+	data, _ = json.Marshal(old)
+	time.Sleep(20 * time.Millisecond)
+	_ = os.WriteFile(s.path, data, 0o600)
+	s.reload()
+	if s.topology.Primary != "ionos-exit" {
+		t.Fatal("stale topology file moved the primary backwards")
+	}
+}
