@@ -31,6 +31,7 @@ type Server struct {
 	// pausedUntil suspends the watchdog's automatic promotion (planned maintenance of the primary).
 	pausedUntil   time.Time
 	lastReconcile time.Time
+	started       time.Time
 }
 
 // Event records one plan or apply for the audit trail.
@@ -48,7 +49,7 @@ func NewServer(topologyPath string, token []byte, applier Applier) (*Server, err
 	if len(token) < 24 {
 		return nil, errors.New("api token must be at least 24 bytes")
 	}
-	s := &Server{path: topologyPath, token: token, applier: applier}
+	s := &Server{path: topologyPath, token: token, applier: applier, started: time.Now()}
 	data, err := os.ReadFile(topologyPath)
 	if err != nil {
 		return nil, err

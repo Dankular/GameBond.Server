@@ -178,3 +178,23 @@ func TestWatchdogPauseHoldsPromotion(t *testing.T) {
 		t.Fatalf("watchdog acted while paused: %q", got)
 	}
 }
+
+func TestWatchdogStartupGraceAndSelfOnly(t *testing.T) {
+	a := &scriptedApplier{state: map[string]string{"ionos-exit": "exited", "apps-exit": "running healthy 0"}}
+	s, _ := newTestServer(t, a)
+	var fails int
+	var last time.Time
+	cfg := WatchdogConfig{Interval: time.Second, Failures: 1, Cooldown: time.Hour, Enforce: true, Grace: time.Minute}
+	if got := s.Check(cfg, &fails, &last, s.started.Add(10*time.Second)); got != "starting up" || s.topology.Primary != "ionos-exit" {
+		t.Fatalf("promoted during startup grace: %q", got)
+	}
+	// a watchdog bound to ionos-exit never promotes apps-exit
+	cfg.Self = "ionos-exit"
+	if got := s.Check(cfg, &fails, &last, s.started.Add(2*time.Minute)); got != "primary unhealthy, no healthy standby" || s.topology.Primary != "ionos-exit" {
+		t.Fatalf("self-only watchdog promoted another exit: %q", got)
+	}
+	cfg.Self = "apps-exit"
+	if got := s.Check(cfg, &fails, &last, s.started.Add(2*time.Minute)); got != "promoted apps-exit" {
+		t.Fatalf("self exit not promoted: %q", got)
+	}
+}

@@ -23,6 +23,9 @@ func main() {
 	watchInterval := flag.Duration("watch-interval", 2*time.Second, "primary health check interval")
 	watchFailures := flag.Int("watch-failures", 3, "consecutive failed checks before the primary is considered down")
 	watchCooldown := flag.Duration("watch-cooldown", 10*time.Minute, "minimum time between automatic promotions")
+	self := flag.String("self", "", "exit ID running beside this watchdog; when set the watchdog only ever promotes that exit")
+	healthTimeout := flag.Duration("health-timeout", 8*time.Second, "bound for one exit health probe; a hung host fails it")
+	grace := flag.Duration("watch-grace", 120*time.Second, "no automatic promotion this long after start (host reboots bring the control plane up before the exits)")
 	flag.Parse()
 	token, err := os.ReadFile(*tokenFile)
 	if err != nil {
@@ -34,7 +37,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("targets: %v", err)
 		}
-		docker := &controlplane.DockerApplier{}
+		docker := &controlplane.DockerApplier{HealthTimeout: *healthTimeout}
 		if err := json.Unmarshal(data, &docker.Targets); err != nil {
 			log.Fatalf("targets: %v", err)
 		}
@@ -45,7 +48,7 @@ func main() {
 		log.Fatalf("control plane: %v", err)
 	}
 	if *watch && applier != nil {
-		go server.Run(controlplane.WatchdogConfig{Interval: *watchInterval, Failures: *watchFailures, Cooldown: *watchCooldown, Enforce: *enforce}, make(chan struct{}), log.Printf)
+		go server.Run(controlplane.WatchdogConfig{Interval: *watchInterval, Failures: *watchFailures, Cooldown: *watchCooldown, Enforce: *enforce, Self: *self, Grace: *grace}, make(chan struct{}), log.Printf)
 		log.Printf("watchdog on (enforce=%t, %s x%d, cooldown %s)", *enforce, *watchInterval, *watchFailures, *watchCooldown)
 	}
 	log.Printf("controlplane listening on %s (applier=%t)", *listen, applier != nil)

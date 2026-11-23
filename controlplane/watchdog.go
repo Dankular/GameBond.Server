@@ -1,0 +1,139 @@
+package controlplane
+
+import (
+	"strings"
+	"time"
+)
+
+// WatchdogConfig tunes automatic primary promotion.
+type WatchdogConfig struct {
+	Interval time.Duration
+	// Failures is how many consecutive failed checks of the primary are required before acting, so one slow
+	// docker call or a restart does not trigger a role swap.
+	Failures int
+	// Cooldown blocks another automatic promotion for this long after one, preventing flapping.
+	Cooldown time.Duration
+	// Enforce makes the watchdog apply promotions; false only records what it would have done.
+	Enforce bool
+	// Self, when set, restricts promotion to this exit: a node that runs the watchdog next to its own exit only
+	// ever promotes itself. It lets the standby host act without the primary host (which may be the one that died)
+	// and keeps two watchdogs from each promoting the other.
+	Self string
+	// Grace suppresses promotion for this long after the control plane starts: after a host reboot the control
+	// plane is up before the exits are, and "primary not healthy yet" must not read as "primary dead".
+	Grace time.Duration
+}
+
+// healthy reports whether an exit's container is running and healthy.
+func healthy(stats map[string]any, err error) bool {
+	if err != nil {
+		return false
+	}
+	state, _ := stats["container"].(string)
+	return strings.HasPrefix(state, "running healthy")
+}
+
+// Check runs one watchdog pass and returns what it decided. It is exported for tests; Run calls it on a ticker.
+func (s *Server) Check(cfg WatchdogConfig, fails *int, lastPromotion *time.Time, now time.Time) string {
+	s.mu.Lock()
+	primary := s.topology.Primary
+	exits := append([]Exit(nil), s.topology.Exits...)
+	s.mu.Unlock()
+	if s.applier == nil {
+		return "no applier"
+	}
+	s.reconcile(now)
+	stats, err := s.applier.Health(primary)
+	if healthy(stats, err) {
+		*fails = 0
+		return "primary healthy"
+	}
+	if cfg.Grace > 0 && now.Sub(s.started) < cfg.Grace {
+		*fails = 0
+		return "starting up"
+	}
+	s.mu.Lock()
+	paused := now.Before(s.pausedUntil)
+	s.mu.Unlock()
+	if paused {
+		*fails = 0
+		return "paused"
+	}
+	*fails++
+	if *fails < cfg.Failures {
+		return "primary unhealthy, waiting"
+	}
+	if !lastPromotion.IsZero() && now.Sub(*lastPromotion) < cfg.Cooldown {
+		return "primary unhealthy, in cooldown"
+	}
+	for _, exit := range exits {
+		if exit.ID == primary || (cfg.Self != "" && exit.ID != cfg.Self) {
+			continue
+		}
+		if !healthy(s.applier.Health(exit.ID)) {
+			continue
+		}
+		if !cfg.Enforce {
+			s.mu.Lock()
+			s.history = append(s.history, Event{At: now.UTC(), Action: "watchdog-would-promote", Primary: exit.ID, Revision: s.topology.Revision})
+			s.mu.Unlock()
+			*fails = 0
+			return "would promote " + exit.ID
+		}
+		s.mu.Lock()
+		code, _ := s.promote(exit.ID, true, "watchdog-promote", true)
+		s.mu.Unlock()
+		*lastPromotion = now
+		*fails = 0
+		if code != 200 {
+			return "promotion of " + exit.ID + " failed"
+		}
+		return "promoted " + exit.ID
+	}
+	return "primary unhealthy, no healthy standby"
+}
+
+// Run checks the primary until stop is closed.
+func (s *Server) Run(cfg WatchdogConfig, stop <-chan struct{}, logf func(string, ...any)) {
+	var fails int
+	var last time.Time
+	ticker := time.NewTicker(cfg.Interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case now := <-ticker.C:
+			if msg := s.Check(cfg, &fails, &last, now); msg != "primary healthy" {
+				logf("watchdog: %s", msg)
+			}
+		}
+	}
+}
+
+// reconcile retries the apply for exits that missed a promotion (their host was down), at most every 10 s.
+func (s *Server) reconcile(now time.Time) {
+	s.mu.Lock()
+	if len(s.stale) == 0 || now.Sub(s.lastReconcile) < 10*time.Second {
+		s.mu.Unlock()
+		return
+	}
+	s.lastReconcile = now
+	plan, err := Render(s.topology)
+	ids := make([]string, 0, len(s.stale))
+	for id := range s.stale {
+		ids = append(ids, id)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return
+	}
+	for _, id := range ids {
+		if s.applier.Apply(id, plan.Configs[id]) == nil {
+			s.mu.Lock()
+			delete(s.stale, id)
+			s.history = append(s.history, Event{At: now.UTC(), Action: "reconcile", Primary: plan.Primary, Revision: plan.Revision, Applied: true})
+			s.mu.Unlock()
+		}
+	}
+}

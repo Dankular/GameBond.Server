@@ -24,7 +24,10 @@ type Target struct {
 // which makes the edge validate the config, push new provisioning to clients, and restart itself on a role change.
 type DockerApplier struct {
 	Targets map[string]Target
-	Timeout time.Duration
+	// Timeout bounds one apply step; HealthTimeout bounds one health probe and should be short, so a hung host
+	// (sshd accepting but never answering) counts as down in seconds instead of stalling the watchdog.
+	Timeout       time.Duration
+	HealthTimeout time.Duration
 }
 
 func (a *DockerApplier) target(id string) (Target, error) {
@@ -40,6 +43,10 @@ func (a *DockerApplier) run(t Target, stdin []byte, script string) ([]byte, erro
 	if timeout == 0 {
 		timeout = 45 * time.Second
 	}
+	return a.runWithin(timeout, t, stdin, script)
+}
+
+func (a *DockerApplier) runWithin(timeout time.Duration, t Target, stdin []byte, script string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	var cmd *exec.Cmd
@@ -86,11 +93,15 @@ func (a *DockerApplier) Health(id string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	state, err := a.run(t, nil, "docker inspect -f '{{.State.Status}} {{.State.Health.Status}} {{.RestartCount}}' "+quote(t.Container))
+	probe := a.HealthTimeout
+	if probe == 0 {
+		probe = 8 * time.Second
+	}
+	state, err := a.runWithin(probe, t, nil, "docker inspect -f '{{.State.Status}} {{.State.Health.Status}} {{.RestartCount}}' "+quote(t.Container))
 	if err != nil {
 		return nil, err
 	}
-	logs, err := a.run(t, nil, "docker logs --tail 1 "+quote(t.Container)+" 2>&1")
+	logs, err := a.runWithin(probe, t, nil, "docker logs --tail 1 "+quote(t.Container)+" 2>&1")
 	if err != nil {
 		return nil, err
 	}
