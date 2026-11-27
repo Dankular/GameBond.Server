@@ -36,6 +36,9 @@ type Server struct {
 	// pausedUntil suspends the watchdog's automatic promotion (planned maintenance of the primary).
 	pausedUntil   time.Time
 	lastReconcile time.Time
+	// segments holds the latest client-declared segment-state per segment id; segMod tracks file mtimes.
+	segments map[string]segmentState
+	segMod   map[string]time.Time
 	started       time.Time
 	loadedMod     time.Time
 }
@@ -66,6 +69,7 @@ func NewServer(topologyPath string, token []byte, applier Applier) (*Server, err
 	if _, err := Render(s.topology); err != nil {
 		return nil, err
 	}
+	s.adoptSegmentFiles()
 	return s, nil
 }
 
@@ -78,6 +82,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/exits/{id}/health", s.auth(s.health))
 	mux.HandleFunc("GET /v1/exits/{id}/config", s.auth(s.renderedConfig))
 	mux.HandleFunc("GET /v1/history", s.auth(s.getHistory))
+	mux.HandleFunc("PUT /v1/segments/{id}/state", s.auth(s.putSegmentState))
+	mux.HandleFunc("GET /v1/segments/{id}/state", s.auth(s.getSegmentState))
 	mux.HandleFunc("POST /v1/watchdog/pause", s.auth(s.pauseWatchdog))
 	return mux
 }
@@ -278,6 +284,9 @@ func (s *Server) renderedConfig(w http.ResponseWriter, r *http.Request) {
 // reload adopts a newer topology file written by a peer control plane (see PublishTopology). Only a higher
 // revision is adopted, so a stale file can never move the primary backwards. The caller must not hold s.mu.
 func (s *Server) reload() {
+	s.mu.Lock()
+	s.adoptSegmentFiles()
+	s.mu.Unlock()
 	fi, err := os.Stat(s.path)
 	if err != nil {
 		return

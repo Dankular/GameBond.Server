@@ -365,6 +365,15 @@ type L2Bridge struct {
 	Policy        *L2Policy        `json:"policy"`
 	LLDPMEDPolicy *L2LLDPMEDPolicy `json:"lldp_med_policy,omitempty"`
 	VLANs         []L2BridgeVLAN   `json:"vlans,omitempty"`
+	// ClientAuthoritative makes the client own DHCP for the whole bridged segment: the exit never
+	// answers DHCPv4 or DHCPv6 for any MAC (listed or not), only advertises listed hosts as
+	// reservations, and leaves DHCP frames to the client. Per-host client_dhcp becomes redundant.
+	// It requires primary gateway provisioning, which carries the reservations to the client.
+	ClientAuthoritative bool `json:"client_authoritative,omitempty"`
+	// SegmentStateFile is an optional read-only path to the client's segment-state JSON (version 1).
+	// Its reservations are merged into the advertised client hosts (explicit hosts win) at startup and
+	// on SIGHUP. A missing, invalid or older file is ignored with a warning. Requires client_authoritative.
+	SegmentStateFile string `json:"segment_state_file,omitempty"`
 }
 
 // L2Host6 pins a DHCPv6 IA_NA address to a client DUID and IAID. ClientIDHex
@@ -495,7 +504,7 @@ type L2Host struct {
 func (b *L2Bridge) clientDHCP() ([]bond.GatewayClientHost, []string) {
 	var hosts []bond.GatewayClientHost
 	for _, h := range b.Hosts {
-		if h.ClientDHCP {
+		if h.ClientDHCP || b.ClientAuthoritative {
 			hosts = append(hosts, bond.GatewayClientHost{MAC: h.MAC, IP: h.IP, Name: h.Name})
 		}
 	}
@@ -556,6 +565,9 @@ func (b *L2Bridge) validate() error {
 			seen[entry.VLANID] = true
 			if entry.Gateway == nil || len(entry.Gateway.VLANs) != 0 {
 				return fmt.Errorf("l2.bridge.vlans[%d].gateway must define one network and cannot nest vlans", i)
+			}
+			if b.ClientAuthoritative {
+				entry.Gateway.ClientAuthoritative = true // the client owns DHCP on every VLAN of the segment
 			}
 			if entry.Gateway.LLDPMEDPolicy != nil {
 				return fmt.Errorf("l2.bridge.vlans[%d].gateway.lldp_med_policy belongs on the VLAN entry", i)
@@ -1145,11 +1157,22 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 	}
 	if c.L2 != nil && c.L2.Bridge != nil {
 		hosts, dns := c.L2.Bridge.clientDHCP()
+		primary := c.Provisioning != nil && c.Provisioning.Mode == bond.GatewayPrimary
 		switch {
-		case len(hosts) == 0:
-		case c.Provisioning == nil || c.Provisioning.Mode != bond.GatewayPrimary:
+		case c.L2.Bridge.SegmentStateFile != "" && !c.L2.Bridge.ClientAuthoritative:
+			return fail(fmt.Errorf("l2.bridge.segment_state_file requires l2.bridge.client_authoritative"))
+		case c.L2.Bridge.ClientAuthoritative && !primary:
+			return fail(fmt.Errorf("l2.bridge.client_authoritative requires primary gateway provisioning (a passthrough exit lists the hosts in provisioning.client_hosts)"))
+		case len(hosts) == 0 && !c.L2.Bridge.ClientAuthoritative:
+		case !primary:
 			return fail(fmt.Errorf("l2.bridge.hosts client_dhcp requires primary gateway provisioning (a passthrough exit lists the hosts in provisioning.client_hosts)"))
 		default:
+			if c.L2.Bridge.SegmentStateFile != "" {
+				hosts = mergeSegmentState(c.Provisioning, hosts, c.L2.Bridge.SegmentStateFile, c.L2.SegmentID)
+			}
+			if len(hosts) > 0 {
+				dns = append([]string(nil), c.L2.Bridge.DNS[:min(len(c.L2.Bridge.DNS), 3)]...)
+			}
 			c.Provisioning.ClientHosts, c.Provisioning.ClientDNS = hosts, dns
 		}
 	}

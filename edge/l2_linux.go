@@ -258,6 +258,7 @@ func openGateway(c *L2Config, fabric *SegmentFabric) (*l2Edge, error) {
 			return nil
 		},
 	}
+	cfg.ClientAuthoritative = b.ClientAuthoritative
 	cfg.DHCPStart, _ = netip.ParseAddr(b.DHCPStart)
 	cfg.DHCPEnd, _ = netip.ParseAddr(b.DHCPEnd)
 	if b.DHCPRelay4 != "" {
@@ -897,7 +898,9 @@ func (e *l2Edge) Stats(now time.Time) map[string]any {
 			"tcp_flows": g.TCPFlows, "udp_flows": g.UDPFlows, "tcp_total": g.TCPTotal, "udp_total": g.UDPTotal,
 			"blocked": g.Blocked, "dial_failed": g.DialFailed, "leases": g.Leases,
 			"dhcp_discover": g.DHCPDiscover, "dhcp_request": g.DHCPRequest, "dhcp_ack": g.DHCPAck, "dhcp_nak": g.DHCPNak,
-			"dhcp_bindings": e.gw.DHCPBindings(),
+			"dhcp_bindings":        e.gw.DHCPBindings(),
+			"client_authoritative": g.ClientAuthoritative, "dhcp_forwarded": g.DHCPForwarded,
+			"segment_state": e.segmentStateStats(),
 			"frames_in":     g.FramesIn, "frames_out": g.FramesOut,
 			"stack": g.Stack, "policy_version": e.gw.PolicyVersion(), "draining": e.gw.Draining(), "devices": e.gw.DeviceStats(), "udp_mappings": e.gw.UDPMappings(),
 			"egress_paths": e.gw.EgressPathHealth(),
@@ -936,6 +939,16 @@ func (e *l2Edge) Stats(now time.Time) map[string]any {
 		st2[k] = v
 	}
 	return st2
+}
+
+// segmentStateStats says which client segment state this exit mirrors (read-only).
+func (e *l2Edge) segmentStateStats() map[string]any {
+	path := ""
+	if e.bridge != nil {
+		path = e.bridge.SegmentStateFile
+	}
+	revision, loaded := SegmentStateRevision(path)
+	return map[string]any{"configured": path != "", "loaded": loaded, "revision": revision}
 }
 
 // SetL2Draining makes the gateway refuse new flows while existing ones carry on; it is how an exit

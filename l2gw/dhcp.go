@@ -202,8 +202,8 @@ func parseDHCP(p []byte) (dhcpMessage, bool) {
 func (d *dhcpServer) handle(m dhcpMessage, now time.Time) []byte {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.client[m.chaddr] {
-		return nil // the client's gVisor stack is this device's DHCP server
+	if d.cfg.ClientAuthoritative || d.client[m.chaddr] {
+		return nil // the client's gVisor stack is the DHCP server for the bridged segment
 	}
 	gw := d.cfg.Address.Addr()
 	if m.serverID.IsValid() && m.serverID != gw {

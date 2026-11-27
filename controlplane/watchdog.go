@@ -130,7 +130,7 @@ func (s *Server) reconcile(now time.Time) {
 		return
 	}
 	for _, id := range ids {
-		if s.applier.Apply(id, plan.Configs[id]) == nil {
+		if s.applier.Apply(id, plan.Configs[id]) == nil && s.republishSegmentStates(id) == nil {
 			s.mu.Lock()
 			delete(s.stale, id)
 			s.history = append(s.history, Event{At: now.UTC(), Action: "reconcile", Primary: plan.Primary, Revision: plan.Revision, Applied: true})

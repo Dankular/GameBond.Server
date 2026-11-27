@@ -68,6 +68,11 @@ type Config struct {
 	Hosts6            []DHCPv6Host
 	Out               func(frame []byte)
 
+	// ClientAuthoritative means the client owns DHCP for the whole bridged segment. The gateway never
+	// answers DHCPv4 or DHCPv6 for any MAC (listed or not), does not feed DHCP frames to its own stack
+	// or relay, and only counts them. Fixed hosts stay reserved and routable.
+	ClientAuthoritative bool
+
 	// AllowPrivate lets devices reach private, loopback and link-local destinations. Off in
 	// production: devices get the internet, not the networks behind the exit.
 	AllowPrivate bool
@@ -115,7 +120,10 @@ type Stats struct {
 	DHCPDiscover, DHCPRequest uint64
 	DHCPAck, DHCPNak          uint64
 	Leases                    int
-	FramesIn, FramesOut       uint64
+	// ClientAuthoritative reports the mode; DHCPForwarded counts DHCPv4/v6 client frames left to the client.
+	ClientAuthoritative bool
+	DHCPForwarded       uint64
+	FramesIn, FramesOut uint64
 	// Stack is the gVisor stack's own receive-side counters, nonzero entries only.
 	Stack map[string]uint64
 }
@@ -132,6 +140,7 @@ type Gateway struct {
 	tcpTotal, udpTotal  atomic.Uint64
 	blocked, dialFailed atomic.Uint64
 	framesIn, framesOut atomic.Uint64
+	dhcpForwarded       atomic.Uint64
 	dhcp                dhcpServer
 	dhcpv6              *dhcpv6Server
 	dhcpv6Relay         *dhcpv6Relay
@@ -405,6 +414,12 @@ func (g *Gateway) InboundFrom(frame []byte, ingressIdentity string) {
 	g.tap(true, frame)
 	now := time.Now()
 	message, dhcp, valid := parseDHCPEthernet(frame)
+	if g.cfg.ClientAuthoritative && (dhcp || isDHCPv6ClientFrame(frame)) {
+		// The client answers DHCP for the segment. Do not consume or answer; the switch has already
+		// flooded the frame to the other ports, so it reaches the client's stack.
+		g.dhcpForwarded.Add(1)
+		return
+	}
 	if dhcp && !valid {
 		return
 	}
@@ -529,6 +544,28 @@ func (g *Gateway) DHCPBindings() []DHCPBinding {
 func dhcpEthernetSourceValid(frame []byte) (isDHCP, valid bool) {
 	_, isDHCP, valid = parseDHCPEthernet(frame)
 	return
+}
+
+// isDHCPv6ClientFrame reports a client-to-server DHCPv6 datagram (UDP 546 to 547) over IPv6,
+// allowing up to two VLAN tags. It does not validate the message.
+func isDHCPv6ClientFrame(frame []byte) bool {
+	offset := 14
+	if len(frame) < offset {
+		return false
+	}
+	etherType := binary.BigEndian.Uint16(frame[12:14])
+	for tags := 0; tags < 2 && (etherType == 0x8100 || etherType == 0x88a8 || etherType == 0x9100); tags++ {
+		if len(frame) < offset+4 {
+			return false
+		}
+		etherType = binary.BigEndian.Uint16(frame[offset+2 : offset+4])
+		offset += 4
+	}
+	if etherType != uint16(header.IPv6ProtocolNumber) || len(frame) < offset+48 {
+		return false
+	}
+	ip := frame[offset:]
+	return ip[0]>>4 == 6 && ip[6] == 17 && binary.BigEndian.Uint16(ip[40:42]) == 546 && binary.BigEndian.Uint16(ip[42:44]) == 547
 }
 
 func parseDHCPEthernet(frame []byte) (dhcpMessage, bool, bool) {
@@ -689,6 +726,7 @@ func (g *Gateway) Stats() Stats {
 		TCPTotal: g.tcpTotal.Load(), UDPTotal: g.udpTotal.Load(),
 		Blocked: g.blocked.Load(), DialFailed: g.dialFailed.Load(),
 		DHCPDiscover: d.discover, DHCPRequest: d.request, DHCPAck: d.ack, DHCPNak: d.nak, Leases: d.leases,
+		ClientAuthoritative: g.cfg.ClientAuthoritative, DHCPForwarded: g.dhcpForwarded.Load(),
 		FramesIn: g.framesIn.Load(), FramesOut: g.framesOut.Load(),
 		Stack: g.stackCounters(),
 	}

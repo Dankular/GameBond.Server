@@ -21,6 +21,9 @@ type Target struct {
 	// TopologyPath is where this exit's host keeps its control plane's topology file. After a promotion the new
 	// topology is written there so the control plane on that host agrees about who is primary.
 	TopologyPath string `json:"topology_path,omitempty"`
+	// SegmentStatePath is where this exit reads the client-declared segment-state document (read-only for the
+	// exit). Empty disables publishing to this exit.
+	SegmentStatePath string `json:"segment_state_path,omitempty"`
 }
 
 // DockerApplier writes a config in place (keeping a timestamped backup) and sends the exit container SIGHUP,
@@ -122,5 +125,15 @@ func (a *DockerApplier) PublishTopology(id string, data []byte) error {
 		return nil
 	}
 	_, err := a.runWithin(15*time.Second, t, data, "set -e; p="+quote(t.TopologyPath)+"; cat > \"$p.tmp\" && chmod 600 \"$p.tmp\" && mv \"$p.tmp\" \"$p\"")
+	return err
+}
+
+// PublishSegmentState writes the client-declared segment state on the exit's host (no signal, no restart).
+func (a *DockerApplier) PublishSegmentState(id string, data []byte) error {
+	t, ok := a.Targets[id]
+	if !ok || t.SegmentStatePath == "" {
+		return nil
+	}
+	_, err := a.runWithin(15*time.Second, t, data, "set -e; p="+quote(t.SegmentStatePath)+"; cat > \"$p.tmp\" && chmod 600 \"$p.tmp\" && mv \"$p.tmp\" \"$p\"")
 	return err
 }
