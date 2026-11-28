@@ -2,13 +2,17 @@ name: server-image
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
   packages: write
 jobs:
-  image:
+  # The pinned Core commit must exist and sit on Core's main; otherwise the image cannot be built.
+  pin:
     runs-on: ubuntu-latest
+    outputs:
+      core: ${{ steps.core.outputs.rev }}
     steps:
       - uses: actions/checkout@v4
       - name: Resolve pinned GameBond.Core commit
@@ -20,10 +24,74 @@ jobs:
           echo "rev=$rev" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Pin is an ancestor of Core main
+        run: |
+          read -r status ahead behind < <(gh api "repos/Dankular/GameBond.Core/compare/${{ steps.core.outputs.rev }}...main" --jq '[.status,.ahead_by,.behind_by]|@tsv')
+          echo "pin ${{ steps.core.outputs.rev }}: $status, main is $ahead commit(s) ahead"
+          case "$status" in
+            identical|ahead) ;;
+            *) echo "::error::go.mod pins a GameBond.Core commit that is not on Core main ($status)"; exit 1 ;;
+          esac
+          [ "$ahead" -le 40 ] || echo "::warning::the GameBond.Core pin is $ahead commits behind main; bump it"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # Linux unit tests of the exit. Informational until a first green run confirms the suite is clean on
+  # Linux (it has Windows-only assumptions locally); then remove continue-on-error and add it to `needs`.
+  test:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: server
       - uses: actions/checkout@v4
         with:
           repository: Dankular/GameBond.Core
-          ref: ${{ steps.core.outputs.rev }}
+          path: core
+      - uses: actions/checkout@v4
+        with:
+          repository: Dankular/GameBond.Client
+          path: client
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+      - run: bash client/tools/ci/mkworkspace.sh core server
+      - run: go vet github.com/Dankular/GameBond.Server/...
+      - run: go test github.com/Dankular/GameBond.Server/... -count=1
+
+  # The exit gateway against the real client link, frame for frame. A change here that the client cannot
+  # follow fails before an image is built, not after it is deployed.
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: server
+      - uses: actions/checkout@v4
+        with:
+          repository: Dankular/GameBond.Core
+          path: core
+      - uses: actions/checkout@v4
+        with:
+          repository: Dankular/GameBond.Client
+          path: client
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+      - run: bash client/tools/ci/mkworkspace.sh core server client/native-edge client/contract
+      - run: go test gamebond.local/contract -count=1
+
+  image:
+    needs: [pin, contract]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Dankular/GameBond.Core
+          ref: ${{ needs.pin.outputs.core }}
           path: .build/GameBond.Core
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -36,6 +104,10 @@ jobs:
           context: .
           push: true
           build-args: GIT_COMMIT=${{ github.sha }}
+          # The release record travels with the image: which Server and Core commits it was built from.
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            io.gamebond.core-commit=${{ needs.pin.outputs.core }}
           tags: ghcr.io/dankular/gamebond-server:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
