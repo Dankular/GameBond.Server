@@ -39,6 +39,12 @@ type NATRule struct {
 	PoolEnd         string `json:"pool_end,omitempty"`
 	InternalAddress string `json:"internal_address,omitempty"`
 	ExternalAddress string `json:"external_address,omitempty"`
+	// FullCone (masquerade only) gives UDP endpoint-independent filtering (RFC 4787 section 5): once a LAN host
+	// has sent from a port, any outside host may reach that mapped port. It is what peer-to-peer game and voice
+	// traffic needs for an "Open NAT" type, and it exposes the mapped port to anyone who can guess it, so it is
+	// opt-in per rule (scope it with source_cidr). Linux has no such conntrack mode, so it is built from an
+	// nftables map learned at egress and used to DNAT unsolicited inbound UDP.
+	FullCone bool `json:"full_cone,omitempty"`
 }
 
 type NATRuleCounter struct {
@@ -172,6 +178,9 @@ func (c NATConfig) Validate(interfaces []Interface) error {
 				return fmt.Errorf("%s dnat uses destination_port for the public match and target_port for the internal port", field)
 			}
 		case "masquerade":
+			if rule.FullCone && rule.Protocol != "" && rule.Protocol != "udp" {
+				return fmt.Errorf("%s.full_cone applies to udp only", field)
+			}
 			if rule.TargetAddress != "" || rule.PoolStart != "" || rule.InternalAddress != "" || rule.ExternalAddress != "" || rule.TargetPort != 0 {
 				return fmt.Errorf("%s masquerade does not accept address or target port fields", field)
 			}
@@ -185,6 +194,9 @@ func (c NATConfig) Validate(interfaces []Interface) error {
 			}
 		default:
 			return fmt.Errorf("%s.type must be snat, dnat, masquerade, pool, or one_to_one", field)
+		}
+		if rule.FullCone && rule.Type != "masquerade" {
+			return fmt.Errorf("%s.full_cone is only valid for masquerade", field)
 		}
 		if rule.Type != "dnat" && rule.TargetPort != 0 {
 			return fmt.Errorf("%s.target_port is only valid for dnat", field)
@@ -228,6 +240,7 @@ func renderNATScript(cfg NATConfig, interfaces []Interface, replace bool) (strin
 	b.WriteString("add table inet " + natTableName + "\n")
 	b.WriteString("add chain inet " + natTableName + " prerouting { type nat hook prerouting priority dstnat; policy accept; }\n")
 	b.WriteString("add chain inet " + natTableName + " postrouting { type nat hook postrouting priority srcnat; policy accept; }\n")
+	var fullCone []NATRule
 	for _, rule := range cfg.Rules {
 		wan := wanNames[rule.WANInterfaceID]
 		if wan == "" {
@@ -235,8 +248,8 @@ func renderNATScript(cfg NATConfig, interfaces []Interface, replace bool) (strin
 		}
 		comment := " comment \"gamebond:" + rule.ID + "\""
 		if rule.Type == "one_to_one" {
-			b.WriteString("add rule inet " + natTableName + " postrouting oifname \"" + wan + "\" ip saddr " + rule.InternalAddress + " counter" + comment + " snat to " + rule.ExternalAddress + "\n")
-			b.WriteString("add rule inet " + natTableName + " prerouting iifname \"" + wan + "\" ip daddr " + rule.ExternalAddress + " counter" + comment + " dnat to " + rule.InternalAddress + "\n")
+			b.WriteString("add rule inet " + natTableName + " postrouting oifname \"" + wan + "\" ip saddr " + rule.InternalAddress + " counter snat to " + rule.ExternalAddress + comment + "\n")
+			b.WriteString("add rule inet " + natTableName + " prerouting iifname \"" + wan + "\" ip daddr " + rule.ExternalAddress + " counter dnat to " + rule.InternalAddress + comment + "\n")
 			continue
 		}
 		var match strings.Builder
@@ -260,7 +273,7 @@ func renderNATScript(cfg NATConfig, interfaces []Interface, replace bool) (strin
 				match.WriteString(" " + rule.Protocol + " dport " + strconv.Itoa(int(rule.DestinationPort)))
 			}
 		}
-		match.WriteString(" counter" + comment)
+		match.WriteString(" counter")
 		switch rule.Type {
 		case "snat":
 			match.WriteString(" snat to " + rule.TargetAddress)
@@ -271,11 +284,37 @@ func renderNATScript(cfg NATConfig, interfaces []Interface, replace bool) (strin
 			}
 		case "masquerade":
 			match.WriteString(" masquerade")
+			if rule.FullCone {
+				fullCone = append(fullCone, rule)
+			}
 		case "pool":
 			match.WriteString(" snat to " + rule.PoolStart + "-" + rule.PoolEnd)
 		}
+		// nft only accepts a rule comment after the statement.
+		match.WriteString(comment)
 		match.WriteString("\n")
 		b.WriteString(match.String())
+	}
+	if len(fullCone) > 0 {
+		// Learn (external port -> internal address and port) from translated egress, then send unsolicited
+		// inbound UDP for a learned port to that host. Entries expire with the UDP mapping (2 minutes idle,
+		// refreshed by every outbound packet).
+		b.WriteString("add map inet " + natTableName + " fullcone { type inet_service : ipv4_addr . inet_service ; flags timeout ; size 65536 ; }\n")
+		b.WriteString("add chain inet " + natTableName + " fullcone_learn { type filter hook postrouting priority srcnat + 1; policy accept; }\n")
+		for _, rule := range fullCone {
+			wan := wanNames[rule.WANInterfaceID]
+			comment := " comment \"gamebond:" + rule.ID + ":fullcone\""
+			learn := "add rule inet " + natTableName + " fullcone_learn oifname \"" + wan + "\" meta l4proto udp"
+			if rule.SourceCIDR != "" {
+				learn += " ct original ip saddr " + rule.SourceCIDR
+			}
+			if rule.DestinationCIDR != "" {
+				learn += " ct original ip daddr " + rule.DestinationCIDR
+			}
+			learn += " update @fullcone { udp sport timeout 2m : ct original ip saddr . ct original proto-src }" + comment + "\n"
+			b.WriteString(learn)
+			b.WriteString("add rule inet " + natTableName + " prerouting iifname \"" + wan + "\" meta l4proto udp counter dnat ip addr . port to udp dport map @fullcone" + comment + "\n")
+		}
 	}
 	return b.String(), nil
 }
