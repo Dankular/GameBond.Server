@@ -15,7 +15,8 @@ set -u
 REPO=Dankular/GameBond.Server
 WORKFLOW=server-image.yml
 IMAGE_REPO=${GAMEBOND_IMAGE_REPO:-ghcr.io/dankular/gamebond-server}
-# Set GAMEBOND_GITEA_URL to follow builds on a Gitea server instead of GitHub (no API rate limit):
+# GAMEBOND_BUILD_SOURCE=github keeps following GitHub Actions/ghcr builds even when GAMEBOND_GITEA_URL is set
+# (it is still needed for peer gating). Set GAMEBOND_GITEA_URL to follow builds on a Gitea server instead:
 # GAMEBOND_GITEA_REPO=owner/name, GAMEBOND_GITEA_TOKEN_FILE=file holding a read token, and
 # GAMEBOND_IMAGE_REPO=<registry host>/<owner>/gamebond-server. The exit must be logged in to that registry.
 GITEA_URL=${GAMEBOND_GITEA_URL:-}
@@ -83,7 +84,7 @@ set_image() {
 # set here would be lost after every call and every poll would count against the limit
 # (360 an hour against 60 unauthenticated).
 latest_build() {
-  [ -n "$GITEA_URL" ] && { gitea_latest_build; return; }
+  [ -n "$GITEA_URL" ] && [ "${GAMEBOND_BUILD_SOURCE:-gitea}" = gitea ] && { gitea_latest_build; return; }
   local ETAG
   ETAG=$(cat "$STATE/etag" 2>/dev/null)
   local url="https://api.github.com/repos/$REPO/actions/workflows/$WORKFLOW/runs?branch=main&status=success&per_page=1"

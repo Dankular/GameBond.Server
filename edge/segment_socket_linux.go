@@ -296,24 +296,34 @@ func NewRemoteSegmentFabricContext(ctx context.Context, segmentID, socketPath, a
 	}, nil
 }
 
+const (
+	remoteAttachWindow  = 45 * time.Second
+	remoteAttachAttempt = 3 * time.Second
+)
+
 func (f *SegmentFabric) attachRemote(_ bond.L2PortConfig, queueDepth int) (*SegmentPort, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.remoteAttach {
 		return nil, errors.New("segment socket: remote fabric supports one attachment")
 	}
-	// Allow the broker container to start after a remote session container. Keep
-	// the retry bounded so bad credentials and unavailable segments fail clearly.
+	// Allow the broker container to start after a remote session container, and the
+	// backbone routes to it to converge (a node that reaches the broker over BGP has no
+	// route to it for the first few seconds). Every attempt is short so a dial into a
+	// not-yet-routed address cannot use up the whole window; the overall retry stays
+	// bounded so bad credentials and unavailable segments fail clearly.
 	ctx := f.remoteCtx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	deadline := time.NewTimer(10 * time.Second)
+	deadline := time.NewTimer(remoteAttachWindow)
 	defer deadline.Stop()
 	var remote *SegmentSocketPort
 	var err error
 	for {
-		remote, err = DialSegmentSocket(ctx, f.remoteSocket, f.identity, f.remoteIdentity, f.remoteToken, queueDepth)
+		attemptCtx, cancel := context.WithTimeout(ctx, remoteAttachAttempt)
+		remote, err = DialSegmentSocket(attemptCtx, f.remoteSocket, f.identity, f.remoteIdentity, f.remoteToken, queueDepth)
+		cancel()
 		if err == nil {
 			break
 		}
