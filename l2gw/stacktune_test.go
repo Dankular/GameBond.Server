@@ -1,6 +1,12 @@
 package l2gw
 
 import (
+	"context"
+	"io"
+	"time"
+
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -37,5 +43,25 @@ func TestGatewayTCPTuningOverrides(t *testing.T) {
 	g.stack.TransportProtocolOption(tcp.ProtocolNumber, &rec)
 	if cc != "cubic" || rec&tcpip.TCPRACKLossDetection != 0 {
 		t.Fatalf("cc=%q rec=%v", cc, rec)
+	}
+}
+
+func TestStackCountersExposeTCPAfterTraffic(t *testing.T) {
+	g, out := newTestGateway(t, func(c *Config) { c.Dial = fakeInternet(t) })
+	dev := newDevice(t, g, out, "10.78.0.50")
+	conn, err := gonet.DialContextTCP(context.Background(), dev.s, internet, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write([]byte("ping"))
+	buf := make([]byte, 4)
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatal(err)
+	}
+	c := g.Stats().Stack
+	if c["tcp_segments_sent"] == 0 || c["tcp_established"] == 0 {
+		t.Fatalf("missing TCP counters: %v", c)
 	}
 }
