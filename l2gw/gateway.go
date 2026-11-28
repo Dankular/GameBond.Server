@@ -76,6 +76,8 @@ type Config struct {
 	// AllowPrivate lets devices reach private, loopback and link-local destinations. Off in
 	// production: devices get the internet, not the networks behind the exit.
 	AllowPrivate bool
+	// TCP tunes the device-facing TCP stack; the zero value selects Reno, SACK+RACK and moderated buffers.
+	TCP TCPTuning
 	// DialTimeout bounds an outbound TCP connect (default 8 s); IdleTCP and IdleUDP close quiet flows.
 	DialTimeout time.Duration
 	IdleTCP     time.Duration // default 30 min
@@ -332,8 +334,9 @@ func New(cfg Config) (*Gateway, error) {
 		g.pdBaseRoutes = append([]tcpip.Route(nil), routes...)
 		g.pdRoutes = make(map[netip.Prefix]dhcpv6PDLease)
 	}
-	sack := tcpip.TCPSACKEnabled(true)
-	s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
+	if err := applyTCPTuning(s, cfg.TCP); err != nil {
+		return nil, err
+	}
 
 	g.installFirewall()
 	g.installForwarders()
