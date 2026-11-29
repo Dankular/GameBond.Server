@@ -61,6 +61,8 @@ services from ports. DNS/IP association is low confidence because CDNs and share
 not retain packet payloads, reassemble streams, identify vendor applications, inspect QUIC, or decrypt traffic unless
 TLS inspection is explicitly enabled. Unknown traffic stays `unknown`.
 
+Optional long-term per-device counters (off by default, counters only) are described in [traffic-history.md](traffic-history.md).
+
 ## TLS inspection and URL paths (`inspection/`)
 
 Inspection is off by default. When enabled, the firewall redirects tunnel-device TCP/443 flows to the local

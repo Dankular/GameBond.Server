@@ -65,6 +65,7 @@ type Classifier struct {
 	unknown   uint64
 	evicted   uint64
 	enabled   atomic.Bool
+	history   atomic.Pointer[History]
 }
 
 func NewClassifier() *Classifier {
@@ -73,8 +74,14 @@ func NewClassifier() *Classifier {
 
 func (c *Classifier) SetEnabled(enabled bool) { c.enabled.Store(enabled) }
 
+// SetHistory attaches the long-term counter store. It is fed from ObservePacket independently of SetEnabled.
+func (c *Classifier) SetHistory(h *History) { c.history.Store(h) }
+
 // ObservePacket records IPv4 headers and transiently reads visible HTTP/TLS host metadata. It retains no payloads.
 func (c *Classifier) ObservePacket(fromDevice bool, packet []byte) {
+	if h := c.history.Load(); h != nil {
+		h.Observe(fromDevice, packet) // lock-free; counters only
+	}
 	if !c.enabled.Load() {
 		return
 	}

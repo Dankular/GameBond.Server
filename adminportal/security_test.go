@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Dankular/GameBond.Server/traffic"
 )
 
 type fakeSecurity struct {
@@ -112,6 +116,50 @@ func TestSecurityRoutesAbsentWithoutAManager(t *testing.T) {
 		t.Fatalf("%d", got.code)
 	}
 	if got := r.do("POST", "/api/security/action", map[string]any{"action": "x"}, token, csrf); got.code != 404 {
+		t.Fatalf("%d", got.code)
+	}
+}
+
+type fakeHistory struct {
+	fakeSecurity
+	device, label, step string
+	from, to            time.Time
+	err                 error
+}
+
+func (f *fakeHistory) TrafficHistory(device, label string, from, to time.Time, step string) (any, error) {
+	f.device, f.label, f.from, f.to, f.step = device, label, from, to, step
+	return map[string]any{"available": true, "step": step}, f.err
+}
+
+func TestTrafficHistoryEndpoint(t *testing.T) {
+	r := newRig(t)
+	if got := r.do("GET", "/api/traffic/history", nil, "", ""); got.code != 401 {
+		t.Fatalf("login is required: %d", got.code)
+	}
+	token, _ := r.login()
+	if got := r.do("GET", "/api/traffic/history", nil, token, ""); got.code != 404 {
+		t.Fatalf("no security manager: %d", got.code)
+	}
+	r.portal.o.Security = &fakeSecurity{}
+	if got := r.do("GET", "/api/traffic/history", nil, token, ""); got.code != 404 {
+		t.Fatalf("a manager without history: %d", got.code)
+	}
+	fake := &fakeHistory{}
+	r.portal.o.Security = fake
+	got := r.do("GET", "/api/traffic/history?device=10.77.0.2&label=tls&from=1000&to=2030-01-01T00:00:00Z&step=1h", nil, token, "")
+	if got.code != 200 || fake.device != "10.77.0.2" || fake.label != "tls" || fake.step != "1h" || fake.from.Unix() != 1000 || fake.to.Year() != 2030 {
+		t.Fatalf("%d %s %+v", got.code, got.raw, fake)
+	}
+	if got = r.do("GET", "/api/traffic/history?from=yesterday", nil, token, ""); got.code != 400 {
+		t.Fatalf("%d", got.code)
+	}
+	fake.err = fmt.Errorf("%w: nope", traffic.ErrBadQuery)
+	if got = r.do("GET", "/api/traffic/history", nil, token, ""); got.code != 400 {
+		t.Fatalf("%d", got.code)
+	}
+	fake.err = errors.New("disk")
+	if got = r.do("GET", "/api/traffic/history", nil, token, ""); got.code != 500 {
 		t.Fatalf("%d", got.code)
 	}
 }
