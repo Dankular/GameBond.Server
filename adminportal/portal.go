@@ -604,6 +604,21 @@ func (p *Portal) apiGet(w http.ResponseWriter, r *http.Request, path string) {
 		p.json(w, 200, status)
 		return
 	}
+	if path == "/api/backup" {
+		secrets := r.URL.Query().Get("include_secrets") == "true"
+		out, err := p.CreateBackup(secrets)
+		if err != nil {
+			p.json(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		if secrets {
+			p.Note("backup downloaded by " + s.Username + " WITH secrets")
+		} else {
+			p.Note("backup downloaded by " + s.Username + " (secrets redacted)")
+		}
+		p.send(w, 200, out, "application/json", [2]string{"Content-Disposition", `attachment; filename="gamebond-backup-` + time.Now().UTC().Format("20060102T150405Z") + `.json"`})
+		return
+	}
 	if p.o.Security != nil && (path == "/api/security" || path == "/api/security/catalog") {
 		if path == "/api/security" {
 			p.json(w, 200, p.o.Security.Overview(r.Context()))
@@ -967,6 +982,21 @@ func (p *Portal) post(w http.ResponseWriter, r *http.Request, path string) {
 		p.json(w, 200, map[string]any{"ok": e == "", "error": msg})
 	case "/api/config":
 		result(p.ApplyConfig(text(b, "text")))
+	case "/api/backup/validate":
+		summary, e := p.ValidateBackup(b["archive"])
+		var msg any
+		if e != "" {
+			msg = e
+		}
+		p.json(w, 200, map[string]any{"ok": e == "", "error": msg, "summary": summary})
+	case "/api/backup/restore":
+		summary, e := p.RestoreBackup(b["archive"])
+		var msg any
+		code := 200
+		if e != "" {
+			code, msg = 422, e
+		}
+		p.json(w, code, map[string]any{"ok": e == "", "error": msg, "summary": summary})
 	case "/api/security":
 		if p.o.Security == nil {
 			p.json(w, 404, map[string]any{"error": "not found"})
