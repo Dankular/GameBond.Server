@@ -63,6 +63,8 @@ type Options struct {
 	TempDir string
 	// Security, when set, serves the firewall, DNS filter and intrusion detection pages.
 	Security SecurityAPI
+	// RemoteAccess, when set, serves the remote-access VPN peer list. It is optional and off unless configured.
+	RemoteAccess RemoteAccessAPI
 	// GatewaySocketPath is optional; when configured, only the gateway's allowlisted Unix API is used.
 	GatewaySocketPath string
 	// LabManager is nil when this process has no configured single-host sandbox backend.
@@ -79,6 +81,15 @@ type SecurityAPI interface {
 	// Apply installs settings live and returns them normalised, ready to be stored in the config file.
 	Apply(ctx context.Context, raw json.RawMessage) (json.RawMessage, error)
 	Do(ctx context.Context, action string, args map[string]any) (any, error)
+}
+
+// RemoteAccessAPI is what the portal needs from the remote-access manager. Mutations apply live and return the
+// normalised section to store in the config file under "remote_access".
+type RemoteAccessAPI interface {
+	Overview(ctx context.Context) any
+	AddPeer(ctx context.Context, name, publicKey string, zones []string) (result any, section json.RawMessage, err error)
+	RemovePeer(ctx context.Context, name string) (section json.RawMessage, err error)
+	PeerConfig(name, privateKey string) (string, error)
 }
 
 // Portal is AdminPortal.
@@ -308,6 +319,11 @@ func (p *Portal) ApplyConfig(text string) string {
 // persistSecurity stores the security section in the config file, leaving every other key and the file's layout as
 // it was. The error text is empty on success.
 func (p *Portal) persistSecurity(section json.RawMessage) string {
+	return p.persistSection("security", section)
+}
+
+// persistSection stores one top-level section of the config file the same way.
+func (p *Portal) persistSection(key string, section json.RawMessage) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	previous, err := p.ReadConfig()
@@ -322,7 +338,7 @@ func (p *Portal) persistSecurity(section json.RawMessage) string {
 	if err != nil {
 		return err.Error()
 	}
-	doc.set("security", fresh)
+	doc.set(key, fresh)
 	var out bytes.Buffer
 	doc.encode(&out, 0)
 	out.WriteByte('\n')
@@ -602,6 +618,19 @@ func (p *Portal) apiGet(w http.ResponseWriter, r *http.Request, path string) {
 		}
 		status["available"] = true
 		p.json(w, 200, status)
+		return
+	}
+	if p.o.RemoteAccess != nil && path == "/api/remote-access" {
+		p.json(w, 200, p.o.RemoteAccess.Overview(r.Context()))
+		return
+	}
+	if p.o.RemoteAccess != nil && path == "/api/remote-access/config" {
+		cfg, err := p.o.RemoteAccess.PeerConfig(r.URL.Query().Get("name"), "")
+		if err != nil {
+			p.json(w, 422, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		p.json(w, 200, map[string]any{"ok": true, "error": nil, "config": cfg, "qr_text": cfg})
 		return
 	}
 	if p.o.Security != nil && (path == "/api/security" || path == "/api/security/catalog") {
@@ -991,6 +1020,41 @@ func (p *Portal) post(w http.ResponseWriter, r *http.Request, path string) {
 		}
 		p.Note("security settings applied and saved")
 		p.json(w, 200, map[string]any{"ok": true, "error": nil})
+	case "/api/remote-access/peers", "/api/remote-access/peers/remove":
+		if p.o.RemoteAccess == nil {
+			p.json(w, 404, map[string]any{"error": "not found"})
+			return
+		}
+		name := text(b, "name")
+		var section json.RawMessage
+		var result any
+		var err error
+		if path == "/api/remote-access/peers" {
+			var zones []string
+			if raw, ok := b["allowed_zones"].([]any); ok {
+				for _, z := range raw {
+					zs, isString := z.(string)
+					if !isString {
+						p.json(w, 400, map[string]any{"error": "allowed_zones must be a list of zone names"})
+						return
+					}
+					zones = append(zones, zs)
+				}
+			}
+			result, section, err = p.o.RemoteAccess.AddPeer(r.Context(), name, text(b, "public_key"), zones)
+		} else {
+			section, err = p.o.RemoteAccess.RemovePeer(r.Context(), name)
+		}
+		if err != nil {
+			p.json(w, 422, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if e := p.persistSection("remote_access", section); e != "" {
+			p.json(w, 500, map[string]any{"ok": false, "applied": true, "error": "applied, but not saved to the configuration file (it will revert at the next restart): " + e})
+			return
+		}
+		p.Note("remote access peers changed and saved")
+		p.json(w, 200, map[string]any{"ok": true, "error": nil, "result": result})
 	case "/api/security/action":
 		if p.o.Security == nil {
 			p.json(w, 404, map[string]any{"error": "not found"})

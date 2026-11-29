@@ -45,6 +45,8 @@ service labels `dns`, `http`, `tls`, `quic`, `ssh`, and `mail`. Service labels a
 nftables; they identify common services, not a specific vendor application. Region data must load before a rule
 using it can replace the active firewall policy. Domain suffix and URL path rules are in the `traffic` section.
 DNS over HTTPS cannot be blocked by port and is not.
+Remote-access VPN peers (see `docs/remote-access.md`) are the reserved zone `vpn`; rules can match them with
+`"direction": "remote"` or `zone:vpn`, and the firewall cannot be switched off while remote access is on.
 
 ## Domain rules and traffic identification (`traffic/`)
 

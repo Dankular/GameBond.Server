@@ -34,6 +34,7 @@ import (
 	"github.com/Dankular/GameBond.Server/edge"
 	"github.com/Dankular/GameBond.Server/l2gw"
 	"github.com/Dankular/GameBond.Server/lab"
+	"github.com/Dankular/GameBond.Server/remoteaccess"
 	"github.com/Dankular/GameBond.Server/security"
 )
 
@@ -137,6 +138,12 @@ func run() (runErr error) {
 		log.Printf("security settings were not applied: %v", err)
 	}
 	go sec.Run(ctx)
+	// Optional remote-access VPN (road-warrior WireGuard). Off unless "remote_access.enabled" is true; its peers are
+	// a firewall zone, so it is refused while the firewall is off. A failure is logged and leaves it off.
+	remote := remoteaccess.New(sec.FW, sec.FW.Run)
+	if _, err := remote.Apply(ctx, c.RemoteAccess); err != nil {
+		log.Printf("remote access was not applied: %v", err)
+	}
 	edge.SetTap(sec.Tap)
 	defer edge.SetTap(nil)
 	edge.SetDNSFilter(&l2gw.DNSHook{
@@ -177,7 +184,7 @@ func run() (runErr error) {
 				latest = mergeStats(latest, stats)
 				mu.Unlock()
 			})
-			portal := adminportal.New(adminportal.Options{Settings: settings, Security: securityAPI{sec}, ConfigPath: *configPath, LabDirectory: "/var/lib/gamebond-labs", LabManagerFactory: labManagerFactory, Hardware: resources.Snapshot,
+			portal := adminportal.New(adminportal.Options{Settings: settings, Security: securityAPI{sec}, RemoteAccess: remoteAccessAPI{remote}, ConfigPath: *configPath, LabDirectory: "/var/lib/gamebond-labs", LabManagerFactory: labManagerFactory, Hardware: resources.Snapshot,
 				GatewaySocketPath: os.Getenv("GAMEBOND_GATEWAY_SOCKET"),
 				Snapshot: func() any {
 					mu.Lock()
@@ -859,6 +866,21 @@ func (a securityAPI) Apply(ctx context.Context, raw json.RawMessage) (json.RawMe
 }
 func (a securityAPI) Do(ctx context.Context, action string, args map[string]any) (any, error) {
 	return a.m.Do(ctx, action, args)
+}
+
+// remoteAccessAPI adapts the remote-access manager to the portal.
+type remoteAccessAPI struct{ m *remoteaccess.Manager }
+
+func (a remoteAccessAPI) Overview(ctx context.Context) any { return a.m.Overview(ctx) }
+func (a remoteAccessAPI) AddPeer(ctx context.Context, name, publicKey string, zones []string) (any, json.RawMessage, error) {
+	res, section, err := a.m.AddPeer(ctx, name, publicKey, zones)
+	return res, section, err
+}
+func (a remoteAccessAPI) RemovePeer(ctx context.Context, name string) (json.RawMessage, error) {
+	return a.m.RemovePeer(ctx, name)
+}
+func (a remoteAccessAPI) PeerConfig(name, privateKey string) (string, error) {
+	return a.m.PeerConfig(name, privateKey)
 }
 
 // restartRequested ends the process with the admin portal's restart status.

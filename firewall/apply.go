@@ -52,6 +52,7 @@ type Manager struct {
 	cfg      Config
 	applied  bool
 	warnings []string
+	remote   *Remote // the remote-access VPN zone, nil when off
 	blocks   map[string]time.Time // address -> when the block ends
 	now      func() time.Time
 }
@@ -67,6 +68,9 @@ func NewManager(run Runner) *Manager {
 func (m *Manager) Apply(ctx context.Context, c Config) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !c.Enabled && m.remote != nil {
+		return errors.New("the firewall cannot be switched off while remote access is on: VPN peers are a firewall zone")
+	}
 	return m.applyLocked(ctx, c)
 }
 
@@ -97,7 +101,7 @@ func (m *Manager) applyLocked(ctx context.Context, c Config) error {
 			}
 		}
 	}
-	in := Inputs{Tunnel: m.Tunnel, Geo: geo, Regions: regions, Blocked: m.activeBlocks()}
+	in := Inputs{Tunnel: m.Tunnel, Geo: geo, Regions: regions, Blocked: m.activeBlocks(), Remote: m.remote}
 	script, warnings, err := Render(c, in)
 	if err != nil {
 		return err
@@ -280,5 +284,8 @@ func parseCounters(raw []byte) map[string]Counter {
 
 // Remove deletes the table (the firewall off, or the process ending).
 func (m *Manager) Remove(ctx context.Context) error {
+	m.mu.Lock()
+	m.remote = nil
+	m.mu.Unlock()
 	return m.Apply(ctx, Config{DefaultOutbound: "allow", Countries: Countries{Mode: "off", Direction: "outbound"}})
 }

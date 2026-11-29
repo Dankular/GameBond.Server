@@ -19,6 +19,7 @@ import (
 	"github.com/Dankular/GameBond.Server/adminportal"
 	"github.com/Dankular/GameBond.Server/backbone"
 	"github.com/Dankular/GameBond.Server/l2gw"
+	"github.com/Dankular/GameBond.Server/remoteaccess"
 	"github.com/Dankular/GameBond.Server/security"
 )
 
@@ -42,6 +43,7 @@ type Config struct {
 	QoS             bond.QoSSettings            `json:"adaptive_qos"`
 	Admin           json.RawMessage             `json:"admin"`
 	Security        json.RawMessage             `json:"security"`
+	RemoteAccess    json.RawMessage             `json:"remote_access"`
 	LossTracking    bool                        `json:"loss_tracking"`
 	DelayControl    bool                        `json:"delay_control"`
 	DelayAssertive  bool                        `json:"delay_assertive"`
@@ -1121,6 +1123,11 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 	if len(c.Security) > 0 && string(bytes.TrimSpace(c.Security)) != "null" {
 		if _, err := security.Parse(c.Security); err != nil {
 			return fail(fmt.Errorf("security: %w", err))
+		}
+	}
+	if len(c.RemoteAccess) > 0 && string(bytes.TrimSpace(c.RemoteAccess)) != "null" {
+		if _, err := remoteaccess.Parse(c.RemoteAccess); err != nil {
+			return fail(err)
 		}
 	}
 	if len(c.Iperf) > 4 {
