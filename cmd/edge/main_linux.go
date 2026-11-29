@@ -899,6 +899,7 @@ type restartRequested struct{}
 
 func (restartRequested) Error() string { return "restart requested from the admin portal" }
 func main() {
+	limitMemoryToCgroup()
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		if _, ok := err.(restartRequested); ok {
