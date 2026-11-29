@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
 	"sync"
 	"time"
@@ -28,6 +29,7 @@ type Manager struct {
 	IDS     *ids.Engine
 	List    *dnsfilter.Filter
 	Traffic *traffic.Classifier
+	Hist    *traffic.History
 
 	inspectionMu     sync.Mutex
 	inspectionCA     *inspection.CA
@@ -48,6 +50,7 @@ type Options struct {
 	GeoDir        string          // where country lists are cached
 	Tunnel        string          // the TUN interface name
 	InspectionDir string          // persistent private storage for the TLS inspection CA
+	HistoryDir    string          // long-term traffic counters (default /var/lib/gamebond-traffic-history)
 }
 
 // New builds the engines and wires them together; nothing runs until Run.
@@ -61,17 +64,45 @@ func New(o Options) *Manager {
 	srv := dnsfilter.NewServer(filter)
 	engine := ids.New(fw)
 	classifier := traffic.NewClassifier()
+	if o.HistoryDir == "" {
+		o.HistoryDir = "/var/lib/gamebond-traffic-history"
+	}
+	hist := traffic.NewHistory(o.HistoryDir)
+	classifier.SetHistory(hist)
 	srv.Observer = func(q dnsfilter.Query) {
 		engine.ObserveDNS(ids.DNSQuery{Client: q.Client, Name: q.Name, RCode: q.RCode})
 		classifier.ObserveDNS(q.Name, q.Answers)
 	}
-	return &Manager{FW: fw, Geo: geo, DNS: srv, IDS: engine, List: filter, Traffic: classifier, inspectionDir: o.InspectionDir}
+	return &Manager{FW: fw, Geo: geo, DNS: srv, IDS: engine, List: filter, Traffic: classifier, Hist: hist, inspectionDir: o.InspectionDir}
 }
 
 // Tap receives every packet the edge forwards (see edge.SetTap).
 func (m *Manager) Tap(fromDevice bool, packet []byte) {
 	m.IDS.Observe(fromDevice, packet)
 	m.Traffic.ObservePacket(fromDevice, packet)
+}
+
+// TrafficHistory answers /api/traffic/history. device and label may be empty; from and to are zero for the defaults.
+func (m *Manager) TrafficHistory(device, label string, from, to time.Time, step string) (any, error) {
+	q := traffic.Query{Label: label, From: from, To: to}
+	var err error
+	if device != "" {
+		if q.Device, err = netip.ParseAddr(device); err != nil {
+			return nil, fmt.Errorf("%w: device is not an IP address", traffic.ErrBadQuery)
+		}
+	}
+	if q.Step, err = traffic.ParseStep(step); err != nil {
+		return nil, err
+	}
+	status := m.Hist.Status()
+	if !status.Enabled {
+		return map[string]any{"available": false, "status": status}, nil
+	}
+	res, err := m.Hist.Query(q)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"available": true, "result": res, "status": status}, nil
 }
 
 // Settings returns the settings in force.
@@ -141,6 +172,9 @@ func (m *Manager) ApplySettings(ctx context.Context, s Settings) error {
 	m.IDS.Apply(s.IDS)
 	m.List.Apply(s.DNSFilter)
 	m.Traffic.SetEnabled(s.Traffic.Enabled || s.Inspection.Enabled)
+	if err := m.Hist.Configure(s.Traffic.History); err != nil {
+		log.Printf("traffic history is not recording: %v", err) // never blocks the security settings
+	}
 	zones := zoneMembers(s.Firewall.Zones)
 	m.DNS.SetPolicy(func(device netip.Addr, name string) (string, string, bool) {
 		return s.Traffic.MatchDomainFor(device, name, zones)
@@ -155,9 +189,11 @@ func (m *Manager) ApplySettings(ctx context.Context, s Settings) error {
 			m.IDS.Apply(prev.IDS)
 			m.List.Apply(prev.DNSFilter)
 			m.Traffic.SetEnabled(prev.Traffic.Enabled || prev.Inspection.Enabled)
+			_ = m.Hist.Configure(prev.Traffic.History)
 			m.DNS.SetPolicy(prevPolicy)
 		} else {
 			m.Traffic.SetEnabled(false)
+			_ = m.Hist.Configure(traffic.HistoryConfig{})
 			m.DNS.SetPolicy(nil)
 		}
 		if prestarted {
@@ -197,6 +233,7 @@ func (m *Manager) Run(ctx context.Context) {
 		m.Geo.Run(ctx, func() []string { return geoCodes(m.Settings()) }, func() { _ = m.FW.Reapply(ctx) })
 	})
 	start(func() { m.IDS.Run(ctx) })
+	start(func() { m.Hist.Run(ctx) })
 	wg.Wait()
 }
 

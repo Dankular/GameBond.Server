@@ -22,6 +22,7 @@ import (
 
 	"github.com/Dankular/GameBond.Server/adminauth"
 	"github.com/Dankular/GameBond.Server/lab"
+	"github.com/Dankular/GameBond.Server/traffic"
 	"golang.org/x/net/websocket"
 )
 
@@ -79,6 +80,11 @@ type SecurityAPI interface {
 	// Apply installs settings live and returns them normalised, ready to be stored in the config file.
 	Apply(ctx context.Context, raw json.RawMessage) (json.RawMessage, error)
 	Do(ctx context.Context, action string, args map[string]any) (any, error)
+}
+
+// TrafficHistoryAPI is optionally implemented by the SecurityAPI value to serve /api/traffic/history.
+type TrafficHistoryAPI interface {
+	TrafficHistory(device, label string, from, to time.Time, step string) (any, error)
 }
 
 // Portal is AdminPortal.
@@ -536,6 +542,16 @@ func (p *Portal) get(w http.ResponseWriter, r *http.Request, path string) {
 	p.json(w, 404, map[string]any{"error": "not found"})
 }
 
+func parseHistoryTime(v string) (time.Time, error) {
+	if v == "" {
+		return time.Time{}, nil
+	}
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+		return time.Unix(n, 0), nil
+	}
+	return time.Parse(time.RFC3339, v)
+}
+
 func (p *Portal) apiGet(w http.ResponseWriter, r *http.Request, path string) {
 	s := p.Sessions.Get(sessionToken(r))
 	if path == "/api/session" {
@@ -625,6 +641,37 @@ func (p *Portal) apiGet(w http.ResponseWriter, r *http.Request, path string) {
 		} else {
 			p.json(w, 200, p.o.Security.Catalog())
 		}
+		return
+	}
+	if path == "/api/traffic/history" {
+		th, ok := p.o.Security.(TrafficHistoryAPI)
+		if !ok || p.o.Security == nil {
+			p.json(w, 404, map[string]any{"error": "not found"})
+			return
+		}
+		q := r.URL.Query()
+		var from, to time.Time
+		for _, f := range []struct {
+			name string
+			dst  *time.Time
+		}{{"from", &from}, {"to", &to}} {
+			t, err := parseHistoryTime(q.Get(f.name))
+			if err != nil {
+				p.json(w, 400, map[string]any{"error": f.name + " must be unix seconds or RFC 3339"})
+				return
+			}
+			*f.dst = t
+		}
+		out, err := th.TrafficHistory(q.Get("device"), q.Get("label"), from, to, q.Get("step"))
+		if errors.Is(err, traffic.ErrBadQuery) {
+			p.json(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		if err != nil {
+			p.json(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		p.json(w, 200, out)
 		return
 	}
 	if path == "/api/gateway/status" {

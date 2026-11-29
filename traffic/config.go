@@ -26,6 +26,8 @@ var zoneNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,23}$`)
 type Config struct {
 	Enabled bool   `json:"enabled"`
 	Rules   []Rule `json:"rules"`
+	// History is the long-term per-device counter store; it is off unless enabled (see history.go).
+	History HistoryConfig `json:"history"`
 }
 
 // Rule matches a domain suffix and, optionally, URL path prefixes.
@@ -43,6 +45,7 @@ func Parse(raw json.RawMessage) (Config, error) {
 	var c Config
 	b := bytes.TrimSpace(raw)
 	if len(b) == 0 || string(b) == "null" {
+		c.History.Normalize()
 		return c, nil
 	}
 	d := json.NewDecoder(bytes.NewReader(b))
@@ -50,10 +53,14 @@ func Parse(raw json.RawMessage) (Config, error) {
 	if err := d.Decode(&c); err != nil {
 		return c, fmt.Errorf("traffic: %w", err)
 	}
+	c.History.Normalize()
 	return c, c.Validate()
 }
 
 func (c Config) Validate() error {
+	if err := c.History.Validate(); err != nil {
+		return err
+	}
 	if len(c.Rules) > MaxRules {
 		return fmt.Errorf("traffic: at most %d rules", MaxRules)
 	}
