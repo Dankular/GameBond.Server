@@ -142,6 +142,7 @@ type Gateway struct {
 	tcpTotal, udpTotal  atomic.Uint64
 	blocked, dialFailed atomic.Uint64
 	framesIn, framesOut atomic.Uint64
+	udpFastUp, udpFastDown atomic.Uint64 // datagrams relayed without the userspace stack
 	dhcpForwarded       atomic.Uint64
 	dhcp                dhcpServer
 	dhcpv6              *dhcpv6Server
@@ -415,6 +416,9 @@ func (g *Gateway) InboundFrom(frame []byte, ingressIdentity string) {
 	}
 	g.framesIn.Add(1)
 	g.tap(true, frame)
+	if g.fastUDPUp(frame) {
+		return
+	}
 	now := time.Now()
 	message, dhcp, valid := parseDHCPEthernet(frame)
 	if g.cfg.ClientAuthoritative && (dhcp || isDHCPv6ClientFrame(frame)) {

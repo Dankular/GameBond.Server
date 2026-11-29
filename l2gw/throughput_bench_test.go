@@ -209,7 +209,7 @@ type tpRig struct {
 	devLink  *channel.Endpoint
 }
 
-func newTPRig(b *testing.B, withDevice bool) *tpRig {
+func newTPRig(b testing.TB, withDevice bool) *tpRig {
 	b.Helper()
 	r := &tpRig{tokDown: make(chan struct{}, 4), devOut: make(chan []byte, 128)}
 	r.pc = newTPPC(&net.UDPAddr{IP: net.IPv4(203, 0, 113, 9), Port: 7})

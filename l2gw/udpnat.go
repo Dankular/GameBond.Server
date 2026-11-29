@@ -28,6 +28,9 @@ type udpMapping struct {
 
 	mu     sync.Mutex
 	eps    map[netip.AddrPort]*gonet.UDPConn // remote address -> device-facing endpoint
+	fastTo map[netip.AddrPort]*net.UDPAddr   // remote address -> its socket address, for the fast path
+	devMAC [6]byte                           // the device's MAC, learned from its frames
+	macSet bool
 	last   time.Time
 	closed bool
 }
@@ -226,6 +229,9 @@ func (m *udpMapping) readLoop() {
 			c = nc
 		}
 		m.touch()
+		if m.fastDown(remote, buf[:n]) {
+			continue
+		}
 		c.Write(buf[:n])
 	}
 }
