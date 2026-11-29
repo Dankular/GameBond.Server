@@ -185,6 +185,7 @@ func Render(c Config, in Inputs) (script string, warnings []string, err error) {
 		}
 		fmt.Fprintf(&b, "\t\tct state new %s counter %s comment \"%s\"\n", m, verdict, r.ID)
 	}
+	c.renderForwardAccept(&b, tun)
 	for _, p := range c.Segmentation.Allow {
 		fmt.Fprintf(&b, "\t\tct state new %s ip saddr @zone_%s ip daddr @zone_%s counter accept comment \"seg\"\n", both, p.From, p.To)
 	}
@@ -199,6 +200,7 @@ func Render(c Config, in Inputs) (script string, warnings []string, err error) {
 	}
 	b.WriteString("\t}\n")
 
+	c.renderNAT(&b, tun)
 	if c.ForceDNS {
 		fmt.Fprintf(&b, "\tchain dns_redirect {\n\t\ttype nat hook prerouting priority -100; policy accept;\n")
 		fmt.Fprintf(&b, "\t\tiifname \"%s\" ip daddr != %s udp dport 53 counter redirect to :53 comment \"dns\"\n", tun, gw)

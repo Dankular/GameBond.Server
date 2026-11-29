@@ -53,6 +53,11 @@ type Config struct {
 	Segmentation Segmentation `json:"segmentation"`
 	Zones        []Zone       `json:"zones"`
 	Rules        []Rule       `json:"rules"`
+	// PortForwards publish public ports on tunnel devices (see PortForward).
+	PortForwards []PortForward `json:"port_forwards"`
+	// ReservedPorts are public ports the host process knows are in use (admin portal, bond transport); forwards
+	// cannot take them. Set by the host, never by the operator.
+	ReservedPorts []ReservedPort `json:"-"`
 	Countries    Countries    `json:"countries"`
 	InspectTLS   bool         `json:"-"`
 }
@@ -337,6 +342,9 @@ func (c Config) Validate() error {
 		if len(r.Comment) > maxComment || !commentPattern.MatchString(r.Comment) {
 			return fmt.Errorf("%s: the comment may use letters, digits, spaces and . , : ( ) / + - up to %d characters", at, maxComment)
 		}
+	}
+	if err := c.validateForwards(); err != nil {
+		return err
 	}
 	if len(regionCount) > MaxCountries {
 		return fmt.Errorf("firewall: at most %d distinct rule regions", MaxCountries)

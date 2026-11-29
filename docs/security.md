@@ -2,6 +2,7 @@
 
 Everything here runs in the server process and is managed from the client's GUI (Network Scanner, Security) through
 the admin portal. Settings live in the `security` key of the server config. Saving from the portal applies them
+see also [port-forwards-ddns.md](port-forwards-ddns.md) for inbound port forwards and dynamic DNS.
 live and then stores them, keeping the other keys and their order; a configuration that does not validate, or that
 nftables refuses, changes nothing (all of it applies or none of it does).
 

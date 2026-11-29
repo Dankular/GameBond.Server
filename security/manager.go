@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"log"
 	"net/netip"
+	"path/filepath"
 	"sync"
 	"time"
 
+	"github.com/Dankular/GameBond.Server/ddns"
 	"github.com/Dankular/GameBond.Server/dnsfilter"
 	"github.com/Dankular/GameBond.Server/firewall"
 	"github.com/Dankular/GameBond.Server/geoip"
@@ -30,6 +32,7 @@ type Manager struct {
 	List    *dnsfilter.Filter
 	Traffic *traffic.Classifier
 	Hist    *traffic.History
+	DDNS    *ddns.Updater
 
 	inspectionMu     sync.Mutex
 	inspectionCA     *inspection.CA
@@ -38,6 +41,7 @@ type Manager struct {
 	inspectionDone   chan struct{}
 	runtimeCtx       context.Context
 	inspectionDir    string
+	reserved         []firewall.ReservedPort
 
 	mu       sync.Mutex
 	settings Settings
@@ -51,6 +55,10 @@ type Options struct {
 	Tunnel        string          // the TUN interface name
 	InspectionDir string          // persistent private storage for the TLS inspection CA
 	HistoryDir    string          // long-term traffic counters (default /var/lib/gamebond-traffic-history)
+	// DDNSDir is private storage for the dynamic DNS token (a 0600 file in a 0700 directory). Empty disables token storage.
+	DDNSDir string
+	// ReservedPorts are public ports the host uses (admin portal, bond transport) that port forwards may not take.
+	ReservedPorts []firewall.ReservedPort
 }
 
 // New builds the engines and wires them together; nothing runs until Run.
@@ -73,7 +81,13 @@ func New(o Options) *Manager {
 		engine.ObserveDNS(ids.DNSQuery{Client: q.Client, Name: q.Name, RCode: q.RCode})
 		classifier.ObserveDNS(q.Name, q.Answers)
 	}
-	return &Manager{FW: fw, Geo: geo, DNS: srv, IDS: engine, List: filter, Traffic: classifier, Hist: hist, inspectionDir: o.InspectionDir}
+	var secret ddns.SecretStore = &ddns.MemorySecret{}
+	if o.DDNSDir != "" {
+		secret = ddns.FileSecret{Path: filepath.Join(o.DDNSDir, "token")}
+	}
+	updater := ddns.New(secret)
+	updater.Logf = log.Printf
+	return &Manager{FW: fw, Geo: geo, DNS: srv, IDS: engine, List: filter, Traffic: classifier, Hist: hist, DDNS: updater, inspectionDir: o.InspectionDir, reserved: o.ReservedPorts}
 }
 
 // Tap receives every packet the edge forwards (see edge.SetTap).
@@ -127,6 +141,11 @@ func (m *Manager) Apply(ctx context.Context, raw json.RawMessage) error {
 func (m *Manager) ApplySettings(ctx context.Context, s Settings) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Port forwards must not take a port the host uses; check before any engine is touched.
+	s.Firewall.ReservedPorts = m.reserved
+	if err := s.Firewall.Validate(); err != nil {
+		return err
+	}
 	prev := m.settings
 	hadPrev := m.loaded
 	prevZones := zoneMembers(prev.Firewall.Zones)
@@ -171,6 +190,7 @@ func (m *Manager) ApplySettings(ctx context.Context, s Settings) error {
 	}
 	m.IDS.Apply(s.IDS)
 	m.List.Apply(s.DNSFilter)
+	m.DDNS.Apply(s.DDNS)
 	m.Traffic.SetEnabled(s.Traffic.Enabled || s.Inspection.Enabled)
 	if err := m.Hist.Configure(s.Traffic.History); err != nil {
 		log.Printf("traffic history is not recording: %v", err) // never blocks the security settings
@@ -188,6 +208,7 @@ func (m *Manager) ApplySettings(ctx context.Context, s Settings) error {
 		if hadPrev {
 			m.IDS.Apply(prev.IDS)
 			m.List.Apply(prev.DNSFilter)
+			m.DDNS.Apply(prev.DDNS)
 			m.Traffic.SetEnabled(prev.Traffic.Enabled || prev.Inspection.Enabled)
 			_ = m.Hist.Configure(prev.Traffic.History)
 			m.DNS.SetPolicy(prevPolicy)
@@ -235,6 +256,7 @@ func (m *Manager) Run(ctx context.Context) {
 	start(func() { m.IDS.Run(ctx) })
 	start(func() { m.Hist.Run(ctx) })
 	start(func() { m.IDS.RunFeeds(ctx) })
+	start(func() { m.DDNS.Run(ctx) })
 	wg.Wait()
 }
 
@@ -377,7 +399,7 @@ func (m *Manager) Catalog() any {
 		"detectors": ids.Specs, "countries": CountryCodes,
 		"applications": []string{"dns", "http", "tls", "quic", "ssh", "mail", "unknown"},
 		"protocols":    []string{"tcp", "udp", "unknown"},
-		"limits":       map[string]any{"rules": firewall.MaxRules, "zones": firewall.MaxZones, "custom_lists": dnsfilter.MaxCustomLists},
+		"limits":       map[string]any{"rules": firewall.MaxRules, "zones": firewall.MaxZones, "custom_lists": dnsfilter.MaxCustomLists, "port_forwards": firewall.MaxPortForwards, "forwards_per_device": firewall.MaxForwardsPerTarget},
 	}
 }
 
@@ -392,6 +414,7 @@ func (m *Manager) Overview(ctx context.Context) any {
 		"ids":        m.IDS.Status(),
 		"traffic":    map[string]any{"classifier": m.Traffic.Status(), "recent": m.Traffic.Recent(100)},
 		"inspection": m.inspectionStatus(s),
+		"ddns":       m.DDNS.Status(),
 	}
 }
 
@@ -433,6 +456,25 @@ func (m *Manager) Do(ctx context.Context, action string, args map[string]any) (a
 			return nil, err
 		}
 		return map[string]any{"ok": true}, m.FW.Reapply(ctx)
+	case "ddns_set_token":
+		if err := ddns.ValidToken(str("token")); err != nil {
+			return nil, err
+		}
+		if err := m.DDNS.Secret.Set(str("token")); err != nil {
+			return nil, err
+		}
+		m.DDNS.ForgetPublished()
+		m.DDNS.Wake()
+		return map[string]any{"ok": true}, nil
+	case "ddns_clear_token":
+		if err := m.DDNS.Secret.Clear(); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+	case "ddns_update_now":
+		m.DDNS.ForgetPublished()
+		m.DDNS.Wake()
+		return map[string]any{"ok": true}, nil
 	case "clear_events":
 		m.IDS.ClearEvents()
 		return map[string]any{"ok": true}, nil
