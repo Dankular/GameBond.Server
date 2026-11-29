@@ -48,3 +48,33 @@ func configureECMPSocket(raw syscall.RawConn, path ECMPPath) error {
 	}
 	return controlErr
 }
+
+// natSocketBuffer is the receive/send buffer asked for each NAT egress socket. The kernel default
+// (208 KiB) overflows when a game server or a download sends a burst: the datagrams are dropped before
+// the gateway can read them, and nothing downstream can recover a frame that never reached it.
+const natSocketBuffer = 4 << 20
+
+// growNATSocket enlarges the buffers of a NAT egress socket. SO_*BUFFORCE ignores net.core.rmem_max and
+// needs CAP_NET_ADMIN; without it the plain option is used and the kernel clamps it. Best effort: a
+// socket that keeps its default buffer still works.
+func growNATSocket(pc net.PacketConn) {
+	sc, ok := pc.(interface {
+		SyscallConn() (syscall.RawConn, error)
+	})
+	if !ok {
+		return
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = raw.Control(func(fd uintptr) {
+		set := func(force, plain int) {
+			if syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, force, natSocketBuffer) != nil {
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, plain, natSocketBuffer)
+			}
+		}
+		set(33, syscall.SO_RCVBUF) // SO_RCVBUFFORCE
+		set(32, syscall.SO_SNDBUF) // SO_SNDBUFFORCE
+	})
+}

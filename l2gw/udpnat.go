@@ -65,6 +65,7 @@ func (g *Gateway) mappingFor(src netip.AddrPort) (*udpMapping, error) {
 	if err != nil {
 		return nil, err
 	}
+	growNATSocket(pc)
 	m := &udpMapping{g: g, src: src, pc: pc, eps: map[netip.AddrPort]*gonet.UDPConn{}, last: time.Now()}
 	if g.udpMaps == nil {
 		g.udpMaps = map[netip.AddrPort]*udpMapping{}
