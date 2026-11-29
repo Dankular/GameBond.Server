@@ -1,7 +1,9 @@
 // Package ids is the server's intrusion detection and prevention for tunnel traffic. It follows the approach of
 // NIST SP 800-94 for the parts that can be done without reading payloads: behaviour analysis of network flows (scans,
 // floods, brute force, unusual DNS, upload spikes against a device's own baseline) and policy signatures (connections
-// to ports that should not be used). It sees packet headers only. Prevention adds the offender to the firewall's
+// to ports that should not be used). Those detectors see packet headers only. Two optional detectors read more: threat
+// feeds (IP and CIDR reputation lists) and a small literal signature matcher over cleartext-visible fields (DNS query
+// names, TLS SNI, HTTP request target and Host); both are off until configured and default to alert. Prevention adds the offender to the firewall's
 // block set for a while; it never blocks the client PC or the server, nor an address on the never-block list.
 package ids
 
@@ -32,6 +34,8 @@ const (
 	InboundFlood  = "inbound_flood"
 	DNSAnomaly    = "dns_anomaly"
 	UploadAnomaly = "upload_anomaly"
+	ThreatFeed    = "threat_feed"
+	Signature     = "signature"
 )
 
 // Spec describes a detector: what it looks for and its defaults.
@@ -59,6 +63,8 @@ var Specs = []Spec{
 	{InboundFlood, "Inbound flood", "An address on the internet sends traffic at an attack rate.", "high", "block", 800, "packets per second", true},
 	{DNSAnomaly, "DNS anomaly", "A device asks for many names that do not exist, or very long names (typical of malware looking for its server, or DNS tunnelling).", "medium", "alert", 50, "suspicious queries per minute", false},
 	{UploadAnomaly, "Upload spike", "A device uploads far more than its own normal, which can mean a compromised device sending data out.", "medium", "alert", 40, "Mbit/s above baseline", false},
+	{ThreatFeed, "Threat feed match", "A device talks to, or is contacted by, an address on a reputation list (IP and CIDR feeds you configure). Off until a feed is configured under threat_feed.", "high", "alert", 1, "matches", false},
+	{Signature, "Payload signature", "Cleartext-visible content matches a rule you configured: a DNS name, a TLS server name, or an HTTP request target or Host. Off until rules are configured under signatures.", "medium", "alert", 1, "matches", false},
 }
 
 func spec(kind string) (Spec, bool) {
@@ -87,6 +93,10 @@ type Config struct {
 	// NeverBlock lists addresses that are only ever alerted about.
 	NeverBlock []string                  `json:"never_block"`
 	Detectors  map[string]DetectorConfig `json:"detectors"`
+	// ThreatFeed and Signatures are off unless enabled; each is further governed by the detector of the same name
+	// (threat_feed, signature), whose action defaults to alert.
+	ThreatFeed FeedConfig      `json:"threat_feed"`
+	Signatures SignatureConfig `json:"signatures"`
 }
 
 // Parse decodes and validates the configuration; unknown fields are refused.
@@ -101,7 +111,15 @@ func Parse(raw json.RawMessage) (Config, error) {
 		return c, fmt.Errorf("ids: %w", err)
 	}
 	c = c.normalised()
-	return c, c.Validate()
+	if err := c.Validate(); err != nil {
+		return c, err
+	}
+	if c.Signatures.Enabled && c.Signatures.RulesFile != "" { // a rules file that does not load or validate refuses the whole configuration
+		if _, err := compileRules(c.Signatures); err != nil {
+			return c, err
+		}
+	}
+	return c, nil
 }
 
 func (c Config) normalised() Config {
@@ -114,6 +132,7 @@ func (c Config) normalised() Config {
 	if c.BlockMinutes == 0 {
 		c.BlockMinutes = 10
 	}
+	c.ThreatFeed = c.ThreatFeed.normalised()
 	return c
 }
 
@@ -150,8 +169,14 @@ func (c Config) Validate() error {
 		if d.Threshold < 0 || d.Threshold > 1_000_000 {
 			return fmt.Errorf("ids: %s: threshold out of range", kind)
 		}
+		if (kind == ThreatFeed || kind == Signature) && d.Threshold != 0 {
+			return fmt.Errorf("ids: %s: has no threshold (every match is a finding)", kind)
+		}
 	}
-	return nil
+	if err := c.ThreatFeed.validate(); err != nil {
+		return err
+	}
+	return c.Signatures.validate()
 }
 
 // resolved is a detector's effective settings.

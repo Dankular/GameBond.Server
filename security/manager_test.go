@@ -171,7 +171,7 @@ func TestOverviewAndCatalogShape(t *testing.T) {
 	}
 	craw, _ := json.Marshal(m.Catalog())
 	json.Unmarshal(craw, &cat)
-	if len(cat.Categories) != 12 || len(cat.Sources) != 10 || len(cat.Lists) < 40 || len(cat.Detectors) != 10 || len(cat.Countries) < 240 {
+	if len(cat.Categories) != 12 || len(cat.Sources) != 10 || len(cat.Lists) < 40 || len(cat.Detectors) != 12 || len(cat.Countries) < 240 {
 		t.Fatalf("%d categories, %d sources, %d lists, %d detectors, %d countries", len(cat.Categories), len(cat.Sources), len(cat.Lists), len(cat.Detectors), len(cat.Countries))
 	}
 	seen := map[string]bool{}
@@ -232,4 +232,34 @@ func TestTapFeedsTheDetector(t *testing.T) {
 		t.Fatal("the tap must reach the detector")
 	}
 	_ = time.Second
+}
+
+func TestIDSFeedAndSignatureSettings(t *testing.T) {
+	dir := t.TempDir()
+	feed, _ := json.Marshal(dir + "/feed.txt")
+	good := `{"ids":{"mode":"detect","threat_feed":{"enabled":true,"sources":[{"id":"drop","file":` + string(feed) + `}]},` +
+		`"signatures":{"enabled":true,"rules":[{"id":"c2","proto":"dns","pattern":"evil.example"}]}}}`
+	s, err := Parse(json.RawMessage(good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if round, err := Parse(s.JSON()); err != nil || !round.IDS.ThreatFeed.Enabled || len(round.IDS.Signatures.Rules) != 1 {
+		t.Fatalf("round trip: %v", err)
+	}
+	for _, bad := range []string{
+		`{"ids":{"threat_feed":{"enabled":true}}}`,
+		`{"ids":{"threat_feed":{"enabled":true,"sources":[{"id":"x","url":"http://insecure.example/l"}]}}}`,
+		`{"ids":{"signatures":{"enabled":true,"rules":[{"id":"c2","proto":"dns","pattern":"evil.example","action":"block"}]}}}`,
+	} {
+		if _, err := Parse(json.RawMessage(bad)); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+	m, _ := newManager(t)
+	if err := m.Apply(context.Background(), json.RawMessage(good)); err != nil {
+		t.Fatal(err)
+	}
+	if m.IDS.Status().Rules != 1 {
+		t.Fatal("rules were not installed")
+	}
 }

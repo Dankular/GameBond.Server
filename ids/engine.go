@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Dankular/GameBond.Server/dnsfilter"
 )
 
 // Blocker is the firewall's block set.
@@ -28,8 +31,12 @@ type Event struct {
 	// Offender is the address that did it: a device, or for inbound detectors an address on the internet.
 	Offender string `json:"offender"`
 	Peer     string `json:"peer,omitempty"`
-	Detail   string `json:"detail"`
-	Count    int    `json:"count"` // how many times this was seen (repeats within a minute are merged)
+	// Rule is the signature rule or threat feed source that matched (threat_feed and signature findings). For those,
+	// the offender is the remote address that would be blocked and the peer is the tunnel device; for a dns rule the
+	// offender is the device and the peer is the name.
+	Rule   string `json:"rule,omitempty"`
+	Detail string `json:"detail"`
+	Count  int    `json:"count"` // how many times this was seen (repeats within a minute are merged)
 	// Action is what was done: alert, blocked, would_block (detect mode or never-block list), block_failed.
 	Action  string `json:"action"`
 	Blocked int    `json:"blocked_for_s,omitempty"`
@@ -62,6 +69,7 @@ type pkt struct {
 	size         int
 	icmpType     byte
 	ports        bool
+	pl           int // offset of the TCP/UDP payload in the packet, 0 when there is none
 }
 
 func parse(b []byte) (pkt, bool) {
@@ -85,10 +93,16 @@ func parse(b []byte) (pkt, bool) {
 	case 6:
 		if len(b) >= hl+14 {
 			p.sport, p.dport, p.flags, p.ports = binary.BigEndian.Uint16(b[hl:]), binary.BigEndian.Uint16(b[hl+2:]), b[hl+13], true
+			if off := int(b[hl+12]>>4) * 4; off >= 20 && hl+off < len(b) {
+				p.pl = hl + off
+			}
 		}
 	case 17:
 		if len(b) >= hl+4 {
 			p.sport, p.dport, p.ports = binary.BigEndian.Uint16(b[hl:]), binary.BigEndian.Uint16(b[hl+2:]), true
+			if hl+8 < len(b) {
+				p.pl = hl + 8
+			}
 		}
 	case 1:
 		if len(b) > hl {
@@ -107,7 +121,7 @@ func pairKey(a netip.Addr, port uint16) uint64 {
 func flowKey(device, remote netip.Addr, port uint16) uint64 {
 	d, r := device.As4(), remote.As4()
 	h := uint64(14695981039346656037)
-	for _, b := range append(append(d[:], r[:]...), byte(port>>8), byte(port)) {
+	for _, b := range [...]byte{d[0], d[1], d[2], d[3], r[0], r[1], r[2], r[3], byte(port >> 8), byte(port)} { // same hash as before, without allocating
 		h ^= uint64(b)
 		h *= 1099511628211
 	}
@@ -183,6 +197,25 @@ type Engine struct {
 	packets   uint64
 	dropped   uint64 // outside addresses not tracked because the table was full
 	jobs      chan blockJob
+
+	// HTTP fetches threat feeds over https; nil until the first feed is fetched, then the dnsfilter client that
+	// refuses private addresses. Tests may replace it.
+	HTTP *http.Client
+	// Threat feeds and signatures. feed and rules are read by the packet path under mu and replaced as a whole.
+	feed        *feedIndex
+	rules       *ruleSet
+	rulesErr    string
+	rulesFile   string
+	rulesMtime  time.Time
+	rulesSize   int64
+	feedMu      sync.Mutex // guards feedStates and serialises refreshes; taken before mu
+	feedStates  map[string]*feedState
+	feedKick    chan struct{}
+	hits        []hit // matches queued by the packet path, drained by Tick
+	hitSeen     map[uint64]int64
+	hitsDropped uint64
+	scratch     [maxURIBytes + 8]byte
+	nameBuf     [maxHostBytes + 8]byte
 }
 
 type blockJob struct {
@@ -194,15 +227,39 @@ type blockJob struct {
 
 // New returns an engine. The blocker may be nil (detection only).
 func New(b Blocker) *Engine {
-	return &Engine{blocker: b, now: time.Now, devs: map[netip.Addr]*dev{}, ext: map[netip.Addr]*ext{}, contacted: map[uint64]int64{}, counts: map[string]uint64{}, offences: map[netip.Addr][]time.Time{}, jobs: make(chan blockJob, 128)}
+	return &Engine{blocker: b, now: time.Now, devs: map[netip.Addr]*dev{}, ext: map[netip.Addr]*ext{}, contacted: map[uint64]int64{}, counts: map[string]uint64{}, offences: map[netip.Addr][]time.Time{}, jobs: make(chan blockJob, 128),
+		feedStates: map[string]*feedState{}, feedKick: make(chan struct{}, 1), hits: make([]hit, 0, maxHits), hitSeen: make(map[uint64]int64, 256)}
 }
 
 // Apply installs a configuration.
 func (e *Engine) Apply(c Config) {
 	c = c.normalised()
+	var rs *ruleSet
+	var rerr error
+	sigOn := c.Signatures.Enabled && c.resolve(Signature).enabled
+	if sigOn {
+		rs, rerr = compileRules(c.Signatures) // outside the lock: it may read a file
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.cfg = c
+	switch {
+	case !sigOn:
+		e.rules, e.rulesErr = nil, ""
+	case rerr != nil:
+		e.rulesErr = rerr.Error() // the previous rules stay in force
+	default:
+		e.rules, e.rulesErr = rs, ""
+	}
+	e.rulesFile = c.Signatures.RulesFile
+	e.rulesMtime, e.rulesSize = fileStamp(e.rulesFile)
+	if !c.ThreatFeed.Enabled || !c.resolve(ThreatFeed).enabled {
+		e.feed = nil
+	}
+	select { // have the feed loop re-read the sources now
+	case e.feedKick <- struct{}{}:
+	default:
+	}
 }
 
 // Config returns the configuration in force.
@@ -226,6 +283,9 @@ func (e *Engine) Observe(fromDevice bool, packet []byte) {
 	}
 	e.packets++
 	now := e.now()
+	if e.feed != nil || e.rules != nil {
+		e.inspect(fromDevice, &p, packet, now)
+	}
 	if fromDevice {
 		if !isDevice(p.src) {
 			return
@@ -346,7 +406,11 @@ func (e *Engine) ObserveDNS(q DNSQuery) {
 	if e.cfg.Mode == "" || e.cfg.Mode == ModeOff || !isDevice(q.Client) {
 		return
 	}
-	d := e.dev(q.Client, e.now())
+	now := e.now()
+	if e.rules != nil && q.Name != "" {
+		e.inspectDNS(q, now)
+	}
+	d := e.dev(q.Client, now)
 	d.dnsTotal++
 	if q.RCode == 3 {
 		d.dnsNX++
@@ -367,6 +431,17 @@ type finding struct {
 	offender netip.Addr
 	peer     string
 	detail   string
+}
+
+// extra carries what threat feed and signature findings add: the rule or source, and values that replace the
+// detector's own severity and action.
+type extra struct {
+	rule, severity, action string
+}
+
+type hitFinding struct {
+	finding
+	extra
 }
 
 // Tick evaluates what was seen since the last call. The edge calls it once a second.
@@ -396,6 +471,7 @@ func (e *Engine) Tick() {
 		}
 	}
 	var found []finding
+	hits := e.drainHits(now)
 	for ip, d := range e.devs {
 		found = append(found, e.tickDevice(ip, d, now, dt)...)
 		if now.Sub(d.lastSeen) > 10*time.Minute {
@@ -413,6 +489,9 @@ func (e *Engine) Tick() {
 	})
 	for _, f := range found {
 		e.emit(now, f)
+	}
+	for _, h := range hits {
+		e.emitX(now, h.finding, h.extra)
 	}
 }
 
@@ -557,24 +636,35 @@ func (e *Engine) tickExternal(ip netip.Addr, x *ext, now time.Time, dt float64) 
 }
 
 // emit records a finding and, in prevent mode, blocks the offender.
-func (e *Engine) emit(now time.Time, f finding) {
+func (e *Engine) emit(now time.Time, f finding) { e.emitX(now, f, extra{}) }
+
+func (e *Engine) emitX(now time.Time, f finding, x extra) {
 	r := e.rate(f.kind)
+	if x.action != "" {
+		r.action = x.action
+	}
+	if x.severity != "" {
+		r.Severity = x.severity
+	}
 	e.counts[f.kind]++
 	for i := len(e.events) - 1; i >= 0 && i >= len(e.events)-60; i-- { // merge repeats
 		ev := &e.events[i]
-		if ev.Kind == f.kind && ev.Offender == f.offender.String() && ev.Peer == f.peer && now.Unix()-ev.Time < int64(mergeWindow.Seconds()) {
+		if ev.Kind == f.kind && ev.Offender == f.offender.String() && ev.Peer == f.peer && ev.Rule == x.rule && now.Unix()-ev.Time < int64(mergeWindow.Seconds()) {
 			ev.Count++
 			ev.Time, ev.Detail = now.Unix(), f.detail
 			return
 		}
 	}
 	e.nextID++
-	ev := Event{ID: e.nextID, Time: now.Unix(), First: now.Unix(), Kind: f.kind, Title: r.Title, Severity: r.Severity, Offender: f.offender.String(), Peer: f.peer, Detail: f.detail, Count: 1, Action: "alert"}
+	ev := Event{ID: e.nextID, Time: now.Unix(), First: now.Unix(), Kind: f.kind, Title: r.Title, Severity: r.Severity, Offender: f.offender.String(), Peer: f.peer, Rule: x.rule, Detail: f.detail, Count: 1, Action: "alert"}
 	if r.action == "block" {
 		switch {
 		case e.neverBlock(f.offender):
 			ev.Action = "would_block"
 			ev.Error = "this address is on the never-block list or is the client or server itself"
+		case (f.kind == ThreatFeed || f.kind == Signature) && !dnsfilter.PublicAddr(f.offender):
+			ev.Action = "would_block"
+			ev.Error = "only public addresses are blocked for feed and signature matches"
 		case e.cfg.Mode != ModePrevent || e.blocker == nil:
 			ev.Action = "would_block"
 		default:
@@ -720,6 +810,12 @@ type Status struct {
 	Packets      uint64           `json:"packets"`
 	Tracked      int              `json:"tracked_devices"`
 	Dropped      uint64           `json:"untracked_sources"`
+	// Feeds, Rules and the rest describe the threat feed and signature matchers; empty while they are off.
+	Feeds       []FeedStatus `json:"threat_feeds,omitempty"`
+	FeedEntries int          `json:"threat_feed_entries,omitempty"`
+	Rules       int          `json:"signature_rules,omitempty"`
+	RulesError  string       `json:"signature_error,omitempty"`
+	HitsDropped uint64       `json:"matches_dropped,omitempty"`
 }
 
 // Status snapshots the engine, newest events first.
@@ -731,12 +827,25 @@ func (e *Engine) Status() Status {
 	if st.Mode == "" {
 		st.Mode, st.Sensitivity, st.BlockMinutes = ModeOff, "medium", 10
 	}
+	if e.rules != nil {
+		st.Rules = len(e.rules.rules)
+	}
+	if e.feed != nil {
+		st.FeedEntries = e.feed.all.n
+	}
+	st.RulesError, st.HitsDropped = e.rulesErr, e.hitsDropped
+	feeds := e.cfg.ThreatFeed.Enabled
 	for _, s := range Specs {
 		r := e.cfg.resolve(s.Kind)
 		st.Detectors = append(st.Detectors, DetectorStatus{Spec: s, Enabled: r.enabled, Action: r.action, Threshold: r.threshold, Seen: e.counts[s.Kind]})
 	}
 	for i := len(e.events) - 1; i >= 0 && len(st.Events) < 200; i-- {
 		st.Events = append(st.Events, e.events[i])
+	}
+	if feeds { // takes feedMu, which is ordered before mu, so it cannot run under the lock
+		e.mu.Unlock()
+		st.Feeds = e.feedStatuses()
+		e.mu.Lock()
 	}
 	return st
 }

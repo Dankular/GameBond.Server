@@ -234,6 +234,7 @@ func (m *Manager) Run(ctx context.Context) {
 	})
 	start(func() { m.IDS.Run(ctx) })
 	start(func() { m.Hist.Run(ctx) })
+	start(func() { m.IDS.RunFeeds(ctx) })
 	wg.Wait()
 }
 

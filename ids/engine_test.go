@@ -144,8 +144,8 @@ func TestSensitivityScalesThresholdsAndExplicitOnesWin(t *testing.T) {
 	if r := c.resolve(PortScan); r.threshold != 7 || r.enabled || r.action != "alert" {
 		t.Fatalf("%+v", r)
 	}
-	if len(Specs) != 10 {
-		t.Fatal("ten detectors")
+	if len(Specs) != 12 {
+		t.Fatal("twelve detectors")
 	}
 }
 
@@ -515,7 +515,7 @@ func TestUnblockClearsHistoryAndCallsTheBlocker(t *testing.T) {
 func TestStatusAndEventBounds(t *testing.T) {
 	r := newRig(t, `{"mode":"detect"}`)
 	st := r.e.Status()
-	if len(st.Detectors) != 10 || st.Mode != "detect" {
+	if len(st.Detectors) != 12 || st.Mode != "detect" {
 		t.Fatalf("%+v", st)
 	}
 	r.e.mu.Lock()
