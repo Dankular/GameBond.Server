@@ -1,5 +1,5 @@
-github.com/Dankular/GameBond.Core v0.1.39 h1:PSz5LrbeHhhNHmTx6jgphborTzQWAd7d0IKqbmLH8hw=
-github.com/Dankular/GameBond.Core v0.1.39/go.mod h1:r5Z9FqwRuaKd2HqHYzgYQyuaBkKbyIuW+AaybWX9L4w=
+github.com/Dankular/GameBond.Core v0.1.43-0.20261129205019-6cd98b6d16cd h1:5pVc7bALxHBpuFhGWGdp7N7oJIajQAe0PXYH2LOsOY8=
+github.com/Dankular/GameBond.Core v0.1.43-0.20261129205019-6cd98b6d16cd/go.mod h1:r5Z9FqwRuaKd2HqHYzgYQyuaBkKbyIuW+AaybWX9L4w=
 github.com/ebitengine/purego v0.11.2 h1:WWiTx8rD8zYdOwSj8O/NiNbsOvSAgJMTlyV1XlbUSeU=
 github.com/ebitengine/purego v0.11.2/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
 github.com/go-ole/go-ole v1.2.6 h1:/Fpf6oFPoeFik9ty7siob0G6Ke8QvQEuVcuChpwXzpY=

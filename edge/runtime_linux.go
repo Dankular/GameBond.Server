@@ -401,6 +401,8 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 		}
 		return ""
 	}
+	// The client shows each exit's CPU, load and UDP drops next to it, so a starved host is visible.
+	options.Load = newHostLoad().Report
 	engine, err := bond.NewSession(key, session, options)
 	if err != nil {
 		return err
