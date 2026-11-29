@@ -1,0 +1,40 @@
+add table ip gamebond_fw
+delete table ip gamebond_fw
+table ip gamebond_fw {
+	set ips_block {
+		type ipv4_addr
+		flags timeout
+	}
+	set zone_gaming {
+		type ipv4_addr
+		elements = { 10.77.0.3 }
+	}
+	chain input {
+		type filter hook input priority -10; policy accept;
+		ct state invalid counter drop comment "invalid"
+		ip saddr @ips_block counter drop comment "ips"
+		ct state established,related accept
+		iifname "lo" accept
+		iifname "gamebond0" udp dport 4436 accept
+		iifname "gamebond0" ip daddr 10.77.0.1 udp dport 53 accept
+		iifname "gamebond0" ip daddr 10.77.0.1 tcp dport 53 accept
+		iifname "gamebond0" icmp type echo-request accept
+		iifname "gamebond0" counter drop comment "protect"
+	}
+	chain forward {
+		type filter hook forward priority -10; policy accept;
+		ct state invalid counter drop comment "invalid"
+		ip saddr @ips_block counter drop comment "ips"
+		ip daddr @ips_block counter drop comment "ips"
+		ct state established,related accept
+		ct state new iifname != "gamebond0" oifname "gamebond0" ip saddr 203.0.113.0/24 counter drop comment "deny-bad"
+		ct state new iifname != "gamebond0" oifname "gamebond0" ct status dnat ip daddr 10.77.0.3 tcp dport 25565 counter accept comment "pfa_mc"
+		ct state new iifname != "gamebond0" oifname "gamebond0" ct status dnat ip daddr 10.77.0.3 udp dport 27016 counter accept comment "pfa_game-udp"
+		ct state new iifname != "gamebond0" oifname "gamebond0" counter drop comment "default_in"
+	}
+	chain port_forward {
+		type nat hook prerouting priority -100; policy accept;
+		iifname != "gamebond0" fib daddr type local tcp dport 25565 counter dnat to 10.77.0.3:25565 comment "pf_mc"
+		iifname != "gamebond0" fib daddr type local ip saddr { 198.51.100.0/24, 192.0.2.7 } udp dport 27015 counter dnat to 10.77.0.3:27016 comment "pf_game-udp"
+	}
+}

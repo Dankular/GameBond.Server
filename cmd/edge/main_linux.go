@@ -32,6 +32,7 @@ import (
 	"github.com/Dankular/GameBond.Server/adminportal"
 	"github.com/Dankular/GameBond.Server/backbone"
 	"github.com/Dankular/GameBond.Server/edge"
+	"github.com/Dankular/GameBond.Server/firewall"
 	"github.com/Dankular/GameBond.Server/l2gw"
 	"github.com/Dankular/GameBond.Server/lab"
 	"github.com/Dankular/GameBond.Server/security"
@@ -132,7 +133,17 @@ func run() (runErr error) {
 	var observers []func(map[string]any)
 	// Firewall, DNS filter and intrusion detection. The manager always exists so a section saved from the portal
 	// takes effect at once; with no "security" key everything stays off.
-	sec := security.New(security.Options{GeoDir: "/tmp/gamebond-geo", Tunnel: c.TunName, InspectionDir: "/var/lib/gamebond-inspection"})
+	// Public ports that port forwards must never take: the bond transport and the admin portal.
+	var reservedPorts []firewall.ReservedPort
+	if address.Port() != 0 {
+		reservedPorts = append(reservedPorts, firewall.ReservedPort{Proto: "both", Port: int(address.Port()), Why: "the bond transport"})
+	}
+	if len(c.Admin) > 0 && string(c.Admin) != "null" {
+		if adminSettings, perr := adminportal.ParseSettings(c.Admin); perr == nil && adminSettings.Enabled {
+			reservedPorts = append(reservedPorts, firewall.ReservedPort{Proto: "tcp", Port: adminSettings.Port, Why: "the admin portal"})
+		}
+	}
+	sec := security.New(security.Options{GeoDir: "/tmp/gamebond-geo", Tunnel: c.TunName, InspectionDir: "/var/lib/gamebond-inspection", DDNSDir: "/var/lib/gamebond-ddns", ReservedPorts: reservedPorts})
 	if err := sec.Apply(ctx, c.Security); err != nil {
 		log.Printf("security settings were not applied: %v", err)
 	}

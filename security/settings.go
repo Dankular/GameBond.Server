@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/Dankular/GameBond.Server/ddns"
 	"github.com/Dankular/GameBond.Server/dnsfilter"
 	"github.com/Dankular/GameBond.Server/firewall"
 	"github.com/Dankular/GameBond.Server/ids"
@@ -21,6 +22,7 @@ type Settings struct {
 	IDS        ids.Config               `json:"ids"`
 	Traffic    traffic.Config           `json:"traffic"`
 	Inspection traffic.InspectionConfig `json:"inspection"`
+	DDNS       ddns.Config              `json:"ddns"`
 }
 
 // Parse validates the whole block. Unknown sections are refused, so a typo cannot silently leave a protection off.
@@ -36,9 +38,9 @@ func Parse(raw json.RawMessage) (Settings, error) {
 	}
 	for k := range parts {
 		switch k {
-		case "firewall", "dns_filter", "ids", "traffic", "inspection":
+		case "firewall", "dns_filter", "ids", "traffic", "inspection", "ddns":
 		default:
-			return s, fmt.Errorf("security: unknown section %q (use firewall, dns_filter, ids, traffic or inspection)", k)
+			return s, fmt.Errorf("security: unknown section %q (use firewall, dns_filter, ids, traffic, inspection or ddns)", k)
 		}
 	}
 	var err error
@@ -52,6 +54,9 @@ func Parse(raw json.RawMessage) (Settings, error) {
 		return s, err
 	}
 	if s.Traffic, err = traffic.Parse(parts["traffic"]); err != nil {
+		return s, err
+	}
+	if s.DDNS, err = ddns.Parse(parts["ddns"]); err != nil {
 		return s, err
 	}
 	if len(parts["inspection"]) > 0 && string(bytes.TrimSpace(parts["inspection"])) != "null" {
