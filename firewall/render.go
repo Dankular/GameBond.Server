@@ -18,6 +18,7 @@ type Inputs struct {
 	Geo     []netip.Prefix // addresses of the selected countries (empty: not loaded)
 	Regions map[string][]netip.Prefix
 	Blocked []Block // active intrusion prevention blocks, kept across a re-render
+	Remote  *Remote // the remote-access VPN zone, nil when remote access is off
 }
 
 // Block is an address blocked until Remaining runs out.
@@ -31,6 +32,13 @@ func (in Inputs) tunnel() string {
 		return "gamebond0"
 	}
 	return in.Tunnel
+}
+
+func (in Inputs) remoteIface() string {
+	if in.Remote == nil {
+		return DefaultRemoteIface
+	}
+	return in.Remote.Iface
 }
 
 func (in Inputs) gateway() string {
@@ -89,6 +97,22 @@ func Render(c Config, in Inputs) (script string, warnings []string, err error) {
 			warnings = append(warnings, "the country lists are not loaded yet, so the country filter is not enforcing anything")
 		}
 	}
+	if rm := in.Remote; rm != nil {
+		if err := rm.validate(c); err != nil {
+			return "", nil, err
+		}
+		addrs := make([]string, 0, len(rm.Peers))
+		for _, p := range rm.Peers {
+			addrs = append(addrs, p.Address)
+		}
+		sort.Strings(addrs)
+		// nft refuses an empty elements line, so it is only written when there are peers.
+		fmt.Fprintf(&b, "\tset zone_%s {\n\t\ttype ipv4_addr\n", RemoteZone)
+		if len(addrs) > 0 {
+			fmt.Fprintf(&b, "\t\telements = { %s }\n", strings.Join(addrs, ", "))
+		}
+		b.WriteString("\t}\n")
+	}
 	for _, z := range c.Zones {
 		members := append([]string(nil), z.Members...)
 		sort.Strings(members)
@@ -127,6 +151,11 @@ func Render(c Config, in Inputs) (script string, warnings []string, err error) {
 	b.WriteString("\t\tip saddr @ips_block counter drop comment \"ips\"\n")
 	b.WriteString("\t\tct state established,related accept\n")
 	b.WriteString("\t\tiifname \"lo\" accept\n")
+	if rm := in.Remote; rm != nil {
+		// VPN peers never reach the exit host itself (not even ping or DNS). The WireGuard port arrives on the
+		// public interface, so it is unaffected.
+		fmt.Fprintf(&b, "\t\tiifname \"%s\" counter drop comment \"vpn_host\"\n", rm.Iface)
+	}
 	if c.ServerProtected() {
 		fmt.Fprintf(&b, "\t\tiifname \"%s\" udp dport 4436 accept\n", tun)
 		if c.InspectTLS {
@@ -144,6 +173,9 @@ func Render(c Config, in Inputs) (script string, warnings []string, err error) {
 	b.WriteString("\t\tct state invalid counter drop comment \"invalid\"\n")
 	b.WriteString("\t\tip saddr @ips_block counter drop comment \"ips\"\n")
 	b.WriteString("\t\tip daddr @ips_block counter drop comment \"ips\"\n")
+	if rm := in.Remote; rm != nil {
+		fmt.Fprintf(&b, "\t\tiifname \"%s\" ip saddr != @zone_%s counter drop comment \"vpn_spoof\"\n", rm.Iface, RemoteZone)
+	}
 	out := fmt.Sprintf("iifname \"%s\" oifname != \"%s\"", tun, tun)
 	inb := fmt.Sprintf("iifname != \"%s\" oifname \"%s\"", tun, tun)
 	both := fmt.Sprintf("iifname \"%s\" oifname \"%s\"", tun, tun)
@@ -175,7 +207,7 @@ func Render(c Config, in Inputs) (script string, warnings []string, err error) {
 		if !r.Enabled {
 			continue
 		}
-		m, err := r.match(tun)
+		m, err := r.match(tun, in.remoteIface())
 		if err != nil {
 			return "", nil, err
 		}
@@ -186,6 +218,21 @@ func Render(c Config, in Inputs) (script string, warnings []string, err error) {
 		fmt.Fprintf(&b, "\t\tct state new %s counter %s comment \"%s\"\n", m, verdict, r.ID)
 	}
 	c.renderForwardAccept(&b, tun)
+	if rm := in.Remote; rm != nil {
+		// After your rules (so they can allow or deny VPN peers) and before the defaults: a peer reaches the LAN
+		// (or only its allowed zones), never the internet through the exit, and nothing starts a connection to a peer.
+		for _, p := range rm.Peers {
+			for _, z := range p.Zones {
+				fmt.Fprintf(&b, "\t\tct state new iifname \"%s\" oifname \"%s\" ip saddr %s ip daddr @zone_%s counter accept comment \"vpn\"\n", rm.Iface, tun, p.Address, z)
+			}
+			if len(p.Zones) > 0 {
+				fmt.Fprintf(&b, "\t\tct state new iifname \"%s\" ip saddr %s counter drop comment \"vpn_zone\"\n", rm.Iface, p.Address)
+			}
+		}
+		fmt.Fprintf(&b, "\t\tct state new iifname \"%s\" oifname \"%s\" counter accept comment \"vpn_lan\"\n", rm.Iface, tun)
+		fmt.Fprintf(&b, "\t\tct state new iifname \"%s\" counter drop comment \"vpn_deny\"\n", rm.Iface)
+		fmt.Fprintf(&b, "\t\tct state new oifname \"%s\" counter drop comment \"vpn_in\"\n", rm.Iface)
+	}
 	for _, p := range c.Segmentation.Allow {
 		fmt.Fprintf(&b, "\t\tct state new %s ip saddr @zone_%s ip daddr @zone_%s counter accept comment \"seg\"\n", both, p.From, p.To)
 	}
@@ -207,6 +254,12 @@ func Render(c Config, in Inputs) (script string, warnings []string, err error) {
 		fmt.Fprintf(&b, "\t\tiifname \"%s\" ip daddr != %s tcp dport 53 counter redirect to :53 comment \"dns\"\n", tun, gw)
 		b.WriteString("\t}\n")
 	}
+	if rm := in.Remote; rm != nil && rm.Masquerade {
+		// LAN devices have no route to the VPN subnet, so they see the server's tunnel address instead.
+		fmt.Fprintf(&b, "\tchain vpn_nat {\n\t\ttype nat hook postrouting priority 100; policy accept;\n")
+		fmt.Fprintf(&b, "\t\toifname \"%s\" ip saddr %s counter masquerade comment \"vpn_nat\"\n", tun, rm.Subnet)
+		b.WriteString("\t}\n")
+	}
 	if c.InspectTLS {
 		fmt.Fprintf(&b, "\tchain tls_redirect {\n\t\ttype nat hook prerouting priority -100; policy accept;\n")
 		fmt.Fprintf(&b, "\t\tiifname \"%s\" ip daddr != 10.77.0.0/24 tcp dport 443 counter redirect to :9445 comment \"tls_inspect\"\n", tun)
@@ -217,7 +270,7 @@ func Render(c Config, in Inputs) (script string, warnings []string, err error) {
 }
 
 // match builds the nft match for a rule's direction, endpoints and protocol.
-func (r Rule) match(tun string) (string, error) {
+func (r Rule) match(tun, remoteIface string) (string, error) {
 	var parts []string
 	switch r.Direction {
 	case "outbound":
@@ -226,6 +279,8 @@ func (r Rule) match(tun string) (string, error) {
 		parts = append(parts, fmt.Sprintf("iifname != \"%s\" oifname \"%s\"", tun, tun))
 	case "between":
 		parts = append(parts, fmt.Sprintf("iifname \"%s\" oifname \"%s\"", tun, tun))
+	case "remote":
+		parts = append(parts, fmt.Sprintf("iifname \"%s\"", remoteIface))
 	default:
 		return "", fmt.Errorf("rule %s: bad direction", r.ID)
 	}

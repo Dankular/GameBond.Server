@@ -86,7 +86,7 @@ type Rule struct {
 	ID        string   `json:"id"`
 	Enabled   bool     `json:"enabled"`
 	Action    string   `json:"action"`    // allow or deny
-	Direction string   `json:"direction"` // outbound (device to internet, default), inbound (internet to device), between (device to device)
+	Direction string   `json:"direction"` // outbound (device to internet, default), inbound (internet to device), between (device to device), remote (remote-access VPN peer to anywhere)
 	Source    string   `json:"source"`
 	Dest      string   `json:"dest"`
 	Proto     string   `json:"proto"` // any, tcp, udp or icmp
@@ -186,7 +186,7 @@ func (c Config) endpoint(s string, zones map[string]bool) error {
 	case s == "any":
 		return nil
 	case strings.HasPrefix(s, "zone:"):
-		if !zones[strings.TrimPrefix(s, "zone:")] {
+		if !zones[strings.TrimPrefix(s, "zone:")] && s != "zone:"+RemoteZone {
 			return fmt.Errorf("%q names a zone that does not exist", s)
 		}
 		return nil
@@ -241,6 +241,9 @@ func (c Config) Validate() error {
 		if zones[z.Name] {
 			return fmt.Errorf("firewall: zone %q is listed twice", z.Name)
 		}
+		if z.Name == RemoteZone {
+			return fmt.Errorf("firewall: zone name %q is reserved for remote-access VPN peers", z.Name)
+		}
 		zones[z.Name] = true
 		if len(z.Members) == 0 || len(z.Members) > MaxZoneSize {
 			return fmt.Errorf("firewall: zone %q needs between 1 and %d members", z.Name, MaxZoneSize)
@@ -292,7 +295,7 @@ func (c Config) Validate() error {
 			seenRegions[cc] = true
 			regionCount[cc] = true
 		}
-		if len(r.Regions) > 0 && r.Direction == "between" {
+		if len(r.Regions) > 0 && (r.Direction == "between" || r.Direction == "remote") {
 			return fmt.Errorf("%s: regions apply only to inbound or outbound traffic", at)
 		}
 		if len(r.Apps) > 8 {
@@ -312,9 +315,9 @@ func (c Config) Validate() error {
 			return fmt.Errorf("%s: choose application or protocol/ports matching, not both", at)
 		}
 		switch r.Direction {
-		case "outbound", "inbound", "between":
+		case "outbound", "inbound", "between", "remote":
 		default:
-			return fmt.Errorf("%s: direction must be outbound, inbound or between", at)
+			return fmt.Errorf("%s: direction must be outbound, inbound, between or remote", at)
 		}
 		if err := c.endpoint(r.Source, zones); err != nil {
 			return fmt.Errorf("%s: source: %w", at, err)
