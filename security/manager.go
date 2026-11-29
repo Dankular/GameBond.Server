@@ -197,6 +197,7 @@ func (m *Manager) Run(ctx context.Context) {
 		m.Geo.Run(ctx, func() []string { return geoCodes(m.Settings()) }, func() { _ = m.FW.Reapply(ctx) })
 	})
 	start(func() { m.IDS.Run(ctx) })
+	start(func() { m.IDS.RunFeeds(ctx) })
 	wg.Wait()
 }
 

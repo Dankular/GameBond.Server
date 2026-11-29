@@ -118,11 +118,66 @@ process peaked near 95 MB resident in a test (container limit 256 MB); a very la
 ## Intrusion detection and prevention (`ids/`)
 
 Follows the vocabulary of NIST SP 800-94: this is network behaviour analysis (flow and header behaviour, plus
-DNS questions), not payload inspection, so it cannot recognise a specific exploit. Ten detectors (port scan, SYN
+DNS questions), not payload inspection, so on its own it cannot recognise a specific exploit (see the optional signature matcher below). Ten behaviour detectors (port scan, SYN
 flood, UDP flood, ICMP flood, brute force, risky port, inbound scan, inbound flood, DNS anomaly, upload anomaly), each
 with an action (alert or block) and threshold; `sensitivity` scales every threshold. Modes: `off`, `detect`,
 `prevent`. Prevention adds the address to a timed block set in the firewall, longer each repeat within 24 h (cap 24 h).
 10.77.0.1, 10.77.0.2 and `never_block` are never blocked. Blocking needs the firewall to be on.
+
+### Threat feeds and payload signatures
+
+Two further detectors, `threat_feed` and `signature`, are off until configured and, like every detector, default to
+`alert`. Neither blocks anything in `detect` mode (it shows `would_block`); blocking needs `mode: "prevent"` and the
+`block` action. Matching is on the packet path under the existing tap, with no per-packet allocation; matches are
+queued (bounded to 256, one per rule/feed, device and remote address per 30 s) and become events on the next tick.
+
+```json
+"ids": { "mode": "detect",
+  "threat_feed": { "enabled": true, "refresh_hours": 12, "max_entries": 200000,
+                   "sources": [ { "id": "drop",  "url": "https://feeds.example.net/drop.txt" },
+                                { "id": "local", "file": "/data/ids/blocklist.txt" } ] },
+  "signatures":  { "enabled": true, "rules_file": "/data/ids/rules.json",
+                   "rules": [ { "id": "c2-dns", "proto": "dns", "pattern": "evil-c2.example", "severity": "high" } ] },
+  "detectors":   { "threat_feed": { "action": "block" } } }
+```
+
+**Threat feed.** IPv4 addresses and CIDRs, one per line (first field; text after `#` or `;` is ignored, so Spamhaus
+DROP, FireHOL netsets and abuse.ch IP lists work). IPv6, private or reserved ranges, and prefixes broader than /8 are
+skipped. A source is an `https` URL (same fetch rules as the DNS filter lists: public addresses only, https-only
+redirects, conditional GET, stale data kept on failure) or an absolute local file path (re-read when it changes). Nothing
+is fetched while `threat_feed.enabled` is false or the mode is `off`. Limits: 8 sources, 32 MiB per source, `max_entries`
+(default 200,000, at most 2,000,000) across all sources; a source that would exceed it is not loaded and the error is
+shown. Lookup is a 64K-bit /16 table in front of sorted per-prefix arrays (about 8 bytes per entry, built once per
+refresh). Traffic between a tunnel device and a listed address, in either direction, is a finding. The event's
+`offender` is the listed remote address (this is what prevent mode blocks, for the time in `block_minutes`), `peer` is the
+device and `rule` is the source id. Only public addresses are blocked, and never `never_block` entries: add your own
+upstream resolvers and anything else that must stay reachable there, since a feed can list a shared or CDN address.
+
+**Signatures.** Literal, case-insensitive patterns only (no regular expressions, so no backtracking cost), matched
+against one field the packet path can see in cleartext:
+
+| `proto` | field matched | `match` values (default first) | default `ports` |
+|---|---|---|---|
+| `dns` | name of a query the filtering resolver saw | `domain` (name or subdomain), `exact`, `contains` | none (not a packet match) |
+| `tls` | SNI in a ClientHello that fits one packet | `domain`, `exact`, `contains` | 443 |
+| `http` | request target (`field: "uri"`, default) | `contains`, `prefix`, `exact` | 80, 8080 |
+| `http` | `Host` header (`field: "host"`) | `domain`, `exact`, `contains` | 80, 8080 |
+
+Rule fields: `id` (unique, `a-z0-9_-`, up to 48), `proto`, `pattern` (printable ASCII, at most 64 characters; domains
+need two labels, `contains` needs 4 characters, a uri `prefix` starts with `/`), optional `field`, `match`, `ports` (up to
+16), `severity` (`low`, `medium` default, `high`), `action` (`alert` default, or `block`, which is refused for `dns` rules
+because a DNS name has no remote address and blocking the device would cut it off), `enabled`, `comment`. A rule's own
+`action` wins over the detector's; without one, the detector's action (default `alert`) applies. A rules file is JSON
+`{"version": 1, "rules": [...]}` with unknown fields, trailing data, duplicate ids and duplicate domain patterns refused;
+it is validated when the settings are applied (a bad file rejects the whole configuration) and reloaded when its
+modification time changes (a bad reload keeps the previous rules and shows the error in the status). At most 512 rules
+and 1 MiB of rules file. For tls and http matches the offender is the remote address and the peer the device; for dns
+the offender is the device and the peer the name.
+
+What it does not do: reassemble streams (a ClientHello or request split across packets is missed), decode percent-escapes
+or compressed bodies, read QUIC, HTTP/2, DoH or any encrypted content, or look at DNS that does not go through the
+GameBond resolver. It is a tripwire for known strings, not an intrusion prevention engine, and a determined sender evades
+it trivially.
 
 ## Container
 
