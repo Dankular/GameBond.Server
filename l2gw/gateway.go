@@ -143,6 +143,7 @@ type Gateway struct {
 	blocked, dialFailed atomic.Uint64
 	framesIn, framesOut atomic.Uint64
 	udpFastUp, udpFastDown atomic.Uint64 // datagrams relayed without the userspace stack
+	fastShards []chan fastJob // upstream UDP writers, one per flow shard; nil relays inline
 	dhcpForwarded       atomic.Uint64
 	dhcp                dhcpServer
 	dhcpv6              *dhcpv6Server
@@ -361,6 +362,7 @@ func New(cfg Config) (*Gateway, error) {
 	}
 	g.done.Add(1)
 	go g.pumpOut(ctx)
+	g.startFastWorkers(ctx)
 	if cfg.IPv6Address.IsValid() {
 		g.done.Add(1)
 		go g.periodicRouterAdvertisements(ctx.Done())

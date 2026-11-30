@@ -1,9 +1,15 @@
 package l2gw
 
 import (
+	"context"
 	"encoding/binary"
+	"hash/maphash"
 	"net"
 	"net/netip"
+	"os"
+	"runtime"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,6 +25,93 @@ import (
 // datagram larger than the MTU) takes the normal path, so behaviour there is unchanged.
 
 var ipID atomic.Uint32
+
+// Upstream datagrams of established flows are written to the public sockets by a pool of workers, one shard per
+// flow hash, so the packet loop does not pay a write syscall per datagram and the syscalls run on several cores. A
+// flow always maps to the same worker, so its datagrams keep their order. With two cores or fewer there is nothing
+// to gain from the hand-off and the write stays inline.
+
+type fastJob struct {
+	pc  net.PacketConn
+	to  *net.UDPAddr
+	buf *[]byte
+	n   int
+}
+
+var (
+	fastPool = sync.Pool{New: func() any { b := make([]byte, 2048); return &b }}
+	fastSeed = maphash.MakeSeed()
+)
+
+const fastShardQueue = 2048
+
+// fastWorkerCount is how many upstream writers to run for this host.
+func fastWorkerCount() int {
+	if v := os.Getenv("GAMEBOND_FAST_WORKERS"); v != "" { // an explicit count, 0 for inline writes
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 64 {
+			return n
+		}
+	}
+	n := runtime.GOMAXPROCS(0)
+	if n <= 2 {
+		return 0
+	}
+	if n > 16 {
+		n = 16
+	}
+	return n
+}
+
+func (g *Gateway) startFastWorkers(ctx context.Context) {
+	n := fastWorkerCount()
+	if n == 0 {
+		return
+	}
+	g.fastShards = make([]chan fastJob, n)
+	for i := range g.fastShards {
+		ch := make(chan fastJob, fastShardQueue)
+		g.fastShards[i] = ch
+		g.done.Add(1)
+		go func() {
+			defer g.done.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case j := <-ch:
+					j.pc.WriteTo((*j.buf)[:j.n], j.to)
+					fastPool.Put(j.buf)
+				}
+			}
+		}()
+	}
+}
+
+// relayUp sends one upstream datagram: to the flow's shard worker when there are workers, inline otherwise. A full
+// shard drops the datagram, as a full socket buffer would.
+func (g *Gateway) relayUp(pc net.PacketConn, to *net.UDPAddr, src, remote netip.AddrPort, payload []byte) {
+	if g.fastShards == nil || len(payload) > 2048 {
+		pc.WriteTo(payload, to)
+		return
+	}
+	var h maphash.Hash
+	h.SetSeed(fastSeed)
+	a, b := src.Addr().As4(), remote.Addr().As4()
+	h.Write(a[:])
+	h.Write(b[:])
+	h.WriteByte(byte(src.Port() >> 8))
+	h.WriteByte(byte(src.Port()))
+	h.WriteByte(byte(remote.Port() >> 8))
+	h.WriteByte(byte(remote.Port()))
+	buf := fastPool.Get().(*[]byte)
+	n := copy(*buf, payload)
+	select {
+	case g.fastShards[h.Sum64()%uint64(len(g.fastShards))] <- fastJob{pc: pc, to: to, buf: buf, n: n}:
+	default:
+		fastPool.Put(buf)
+		g.blocked.Add(1)
+	}
+}
 
 // fastUDPUp relays an upstream IPv4 UDP frame of an established flow. It reports whether it consumed the frame.
 func (g *Gateway) fastUDPUp(f []byte) bool {
@@ -69,7 +162,7 @@ func (g *Gateway) fastUDPUp(f []byte) bool {
 	m.last = time.Now()
 	m.mu.Unlock()
 	g.learnNeighbour(f)
-	m.pc.WriteTo(f[42:14+total], to)
+	g.relayUp(m.pc, to, src, remote, f[42:14+total])
 	g.udpFastUp.Add(1)
 	return true
 }
