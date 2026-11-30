@@ -144,6 +144,7 @@ type Gateway struct {
 	blocked, dialFailed atomic.Uint64
 	framesIn, framesOut atomic.Uint64
 	udpFastUp, udpFastDown atomic.Uint64 // datagrams relayed without the userspace stack
+	rawRX      *rawRX // optional raw-frame downstream receiver, paired with rawTX
 	rawTX      *rawTX // optional raw-frame upstream transmit (GAMEBOND_RAW_TX)
 	fastShards []chan fastJob // upstream UDP writers, one per flow shard; nil relays inline
 	dhcpForwarded       atomic.Uint64
@@ -369,6 +370,13 @@ func New(cfg Config) (*Gateway, error) {
 		log.Printf("l2gw: raw tx disabled: %v", err)
 	} else {
 		g.rawTX = rt
+		if rt != nil {
+			if rx, err := newRawRX(g, ctx); err != nil {
+				log.Printf("l2gw: raw rx disabled: %v", err)
+			} else {
+				g.rawRX = rx
+			}
+		}
 	}
 	if cfg.IPv6Address.IsValid() {
 		g.done.Add(1)

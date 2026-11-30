@@ -168,6 +168,9 @@ func (g *Gateway) fastUDPUp(f []byte) bool {
 				m.pubPort = uint16(la.Port)
 			}
 		}
+		if m.pubPort != 0 && g.rawRX != nil && !m.rawRx.Load() {
+			g.rawRX.claim(m.pubPort, m)
+		}
 		if m.pubPort != 0 && g.rawTX.send(m.pubPort, remote, f[42:14+total]) {
 			g.udpFastUp.Add(1)
 			return true

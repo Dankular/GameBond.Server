@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -29,6 +30,7 @@ type udpMapping struct {
 	mu     sync.Mutex
 	eps    map[netip.AddrPort]*gonet.UDPConn // remote address -> device-facing endpoint
 	pubPort uint16 // the public socket's local port, for raw transmit
+	rawRx   atomic.Bool // the raw receiver delivers this mapping's replies
 	fastTo map[netip.AddrPort]*net.UDPAddr   // remote address -> its socket address, for the fast path
 	devMAC [6]byte                           // the device's MAC, learned from its frames
 	macSet bool
@@ -119,6 +121,9 @@ func (m *udpMapping) close() {
 		eps = append(eps, c)
 	}
 	m.mu.Unlock()
+	if rx := m.g.rawRX; rx != nil && m.pubPort != 0 {
+		rx.forget(m.pubPort)
+	}
 	m.pc.Close()
 	for _, c := range eps {
 		c.Close()
@@ -204,37 +209,45 @@ func (m *udpMapping) readLoop() {
 			continue
 		}
 		ap := ua.AddrPort()
-		remote := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-		if remote.Addr().Is4() != m.src.Addr().Is4() {
+		if m.rawRx.Load() { // the raw receiver owns delivery; the socket only keeps the port reserved
 			continue
 		}
-		m.mu.Lock()
-		c := m.eps[remote]
-		m.mu.Unlock()
-		if c == nil {
-			if m.g.cfg.RestrictedUDP || m.g.draining.Load() {
-				m.g.blocked.Add(1)
-				continue
-			}
-			// A new peer talking to a port the device opened: the full-cone case. Hard-blocked
-			// sources (loopback, multicast, the exit's own networks) are never let in.
-			if blockedHard(remote.Addr()) && !m.g.cfg.AllowPrivate {
-				m.g.blocked.Add(1)
-				continue
-			}
-			nc, err := m.g.deviceEndpoint(remote, m.src)
-			if err != nil {
-				continue
-			}
-			m.attach(remote, nc, nil)
-			c = nc
-		}
-		m.touch()
-		if m.fastDown(remote, buf[:n]) {
-			continue
-		}
-		c.Write(buf[:n])
+		m.deliver(netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), buf[:n])
 	}
+}
+
+// deliver hands one datagram that reached the mapping's public port, from remote, to the device. It is the body of
+// readLoop, shared with the raw receiver.
+func (m *udpMapping) deliver(remote netip.AddrPort, payload []byte) {
+	if remote.Addr().Is4() != m.src.Addr().Is4() {
+		return
+	}
+	m.mu.Lock()
+	c := m.eps[remote]
+	m.mu.Unlock()
+	if c == nil {
+		if m.g.cfg.RestrictedUDP || m.g.draining.Load() {
+			m.g.blocked.Add(1)
+			return
+		}
+		// A new peer talking to a port the device opened: the full-cone case. Hard-blocked
+		// sources (loopback, multicast, the exit's own networks) are never let in.
+		if blockedHard(remote.Addr()) && !m.g.cfg.AllowPrivate {
+			m.g.blocked.Add(1)
+			return
+		}
+		nc, err := m.g.deviceEndpoint(remote, m.src)
+		if err != nil {
+			return
+		}
+		m.attach(remote, nc, nil)
+		c = nc
+	}
+	m.touch()
+	if m.fastDown(remote, payload) {
+		return
+	}
+	c.Write(payload)
 }
 
 // deviceEndpoint makes a stack endpoint that speaks to the device as remote: bound to the remote's
