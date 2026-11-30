@@ -3,63 +3,82 @@ package l2gw
 import (
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// memLink is one end of an in-process frame link. Send blocks when the peer's queue is full (lossless, the way a
-// zero-loss throughput search backs off), so what comes out the other end is exactly what went in.
+// memLink is one end of an in-process frame link, modelled on a NIC's descriptor ring: Send copies the frame into the
+// peer's ring and publishes it with one atomic store, and waits (lossless, the way a zero-loss throughput search backs
+// off) when the ring is full. Recv is single-consumer.
 type memLink struct {
-	in     chan []byte
+	slots  [][]byte
+	lens   []int
+	mask   uint64
+	head   atomic.Uint64 // next slot to read (owned by Recv)
+	tail   atomic.Uint64 // next slot to write (owned by the peer's Send)
+	sendMu sync.Mutex
 	peer   *memLink
 	closed atomic.Bool
-	once   sync.Once
-	pool   sync.Pool
 }
 
 func memPair(depth int) (*memLink, *memLink) {
-	a, b := &memLink{in: make(chan []byte, depth)}, &memLink{in: make(chan []byte, depth)}
-	a.peer, b.peer = b, a
-	for _, l := range []*memLink{a, b} {
-		l.pool.New = func() any { return make([]byte, 2048) }
+	mk := func() *memLink {
+		l := &memLink{slots: make([][]byte, depth), lens: make([]int, depth), mask: uint64(depth - 1)}
+		for i := range l.slots {
+			l.slots[i] = make([]byte, 2048)
+		}
+		return l
 	}
+	a, b := mk(), mk()
+	a.peer, b.peer = b, a
 	return a, b
 }
 
 func (l *memLink) Send(f []byte) error {
-	buf := l.peer.pool.Get().([]byte)[:len(f)]
-	copy(buf, f)
-	select {
-	case l.peer.in <- buf:
-		return nil
-	case <-l.peer.stop():
-		return ErrClosedLink
+	r := l.peer
+	l.sendMu.Lock()
+	defer l.sendMu.Unlock()
+	t := r.tail.Load()
+	for t-r.head.Load() > r.mask {
+		if r.closed.Load() {
+			return net.ErrClosed
+		}
+		runtime.Gosched()
 	}
-}
-
-var ErrClosedLink = net.ErrClosed
-
-func (l *memLink) stop() <-chan struct{} {
-	return nil // a nil channel never fires: the sender simply waits for room
+	idx := t & r.mask
+	r.lens[idx] = copy(r.slots[idx], f)
+	r.tail.Store(t + 1)
+	return nil
 }
 
 func (l *memLink) Recv(buf []byte) (int, bool, error) {
 	if l.closed.Load() {
 		return 0, false, net.ErrClosed
 	}
-	select {
-	case f := <-l.in:
-		n := copy(buf, f)
-		l.pool.Put(f[:cap(f)])
-		return n, false, nil
-	case <-time.After(20 * time.Millisecond):
-		return 0, false, nil
+	deadline := time.Now().Add(20 * time.Millisecond)
+	for spins := 0; ; spins++ {
+		h := l.head.Load()
+		if h < l.tail.Load() {
+			idx := h & l.mask
+			n := copy(buf, l.slots[idx][:l.lens[idx]])
+			l.head.Store(h + 1)
+			return n, false, nil
+		}
+		switch {
+		case spins < 200:
+			runtime.Gosched()
+		case time.Now().After(deadline):
+			return 0, false, nil
+		default:
+			time.Sleep(20 * time.Microsecond)
+		}
 	}
 }
 
-func (l *memLink) Close() error { l.once.Do(func() { l.closed.Store(true) }); return nil }
+func (l *memLink) Close() error { l.closed.Store(true); return nil }
 
 var (
 	gwPublicIP = netip.MustParseAddr("198.51.100.1")
