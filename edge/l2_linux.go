@@ -413,6 +413,7 @@ func (e *l2Edge) startFabric(parent context.Context) error {
 
 func (e *l2Edge) enqueueFabric(port *SegmentPort, frame SegmentFrame) {
 	e.qmu.Lock()
+	wasEmpty := len(e.fabricQ) == 0
 	if len(e.fabricQ) < 4096 {
 		e.fabricQ = append(e.fabricQ, fabricDelivery{port: port, frame: frame.Frame, ingressPort: frame.IngressPort, ingressIdentity: frame.IngressIdentity})
 	} else {
@@ -421,7 +422,7 @@ func (e *l2Edge) enqueueFabric(port *SegmentPort, frame SegmentFrame) {
 		return
 	}
 	e.qmu.Unlock()
-	if e.notifyFD >= 0 {
+	if wasEmpty && e.notifyFD >= 0 { // a non-empty queue already has a wakeup pending or is being drained
 		_, _ = unix.Write(e.notifyFD, []byte{1, 0, 0, 0, 0, 0, 0, 0})
 	}
 }
@@ -630,13 +631,16 @@ func l2RestartSettings(c *L2Config) L2Config {
 // enqueue is called from the gateway's goroutines; the packet loop does the sending.
 func (e *l2Edge) enqueue(frame []byte) {
 	e.qmu.Lock()
+	wasEmpty := len(e.q) == 0
 	if len(e.q) < 4096 {
 		e.q = append(e.q, frame)
 	} else {
 		e.tapFull.Add(1)
 	}
 	e.qmu.Unlock()
-	unix.Write(e.fd, []byte{1, 0, 0, 0, 0, 0, 0, 0})
+	if wasEmpty { // one wakeup per batch: a non-empty queue already has one pending or is being drained
+		unix.Write(e.fd, []byte{1, 0, 0, 0, 0, 0, 0, 0})
+	}
 }
 
 // drainGateway runs on the packet loop when the eventfd fires.
