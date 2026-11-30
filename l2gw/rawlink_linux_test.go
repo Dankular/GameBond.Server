@@ -18,6 +18,7 @@ func TestRawRoundTripAFPacket(t *testing.T) {
 		t.Skip("set GAMEBOND_RAW_TEST=1 on a prepared host")
 	}
 	t.Setenv("GAMEBOND_RAW_TX", "lo,00:00:00:00:00:00,192.0.2.77")
+	t.Setenv("GAMEBOND_RAW_TX_RING", "1")
 	sink, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(192, 0, 2, 77)})
 	if err != nil {
 		t.Fatal(err)
