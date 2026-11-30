@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -62,7 +63,7 @@ func BenchmarkFastUpReal(b *testing.B) {
 	const flows = 32
 	sinkPort := uint16(sink.LocalAddr().(*net.UDPAddr).Port)
 	mk := func(sp uint16) []byte {
-		f := tpUDPFrame(1400, sp, sinkPort)
+		f := tpUDPFrame(benchSize(), sp, sinkPort)
 		copy(f[14+16:14+20], hostIP.To4())
 		f[14+10], f[14+11] = 0, 0
 		var sum uint32
@@ -132,4 +133,12 @@ func BenchmarkFastUpReal(b *testing.B) {
 	b.ReportMetric(float64(delivered)/el.Seconds()/1e6, "Mpps-delivered")
 	b.ReportMetric(float64(delivered)*1400*8/el.Seconds()/1e9, "Gbit/s-delivered")
 	b.ReportMetric(float64(fast-delivered)/float64(fast)*100, "loss%")
+}
+
+// benchSize is the frame payload for the real-socket benchmark; GAMEBOND_BENCH_SIZE selects an RFC 2544 frame size.
+func benchSize() int {
+	if n, err := strconv.Atoi(os.Getenv("GAMEBOND_BENCH_SIZE")); err == nil && n >= 64 && n <= 1500 {
+		return n - 14
+	}
+	return 1400
 }
