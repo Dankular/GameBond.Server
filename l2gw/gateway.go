@@ -366,17 +366,11 @@ func New(cfg Config) (*Gateway, error) {
 	g.done.Add(1)
 	go g.pumpOut(ctx)
 	g.startFastWorkers(ctx)
-	if rt, err := newRawTXFromEnv(); err != nil {
-		log.Printf("l2gw: raw tx disabled: %v", err)
-	} else {
+	if rt, link, err := newRawFromEnv(); err != nil {
+		log.Printf("l2gw: raw path disabled: %v", err)
+	} else if rt != nil {
 		g.rawTX = rt
-		if rt != nil {
-			if rx, err := newRawRX(g, ctx); err != nil {
-				log.Printf("l2gw: raw rx disabled: %v", err)
-			} else {
-				g.rawRX = rx
-			}
-		}
+		g.rawRX = newRawRX(g, ctx, link)
 	}
 	if cfg.IPv6Address.IsValid() {
 		g.done.Add(1)
