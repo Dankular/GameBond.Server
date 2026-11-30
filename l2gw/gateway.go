@@ -10,6 +10,7 @@ package l2gw
 
 import (
 	"bytes"
+	"log"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -143,6 +144,7 @@ type Gateway struct {
 	blocked, dialFailed atomic.Uint64
 	framesIn, framesOut atomic.Uint64
 	udpFastUp, udpFastDown atomic.Uint64 // datagrams relayed without the userspace stack
+	rawTX      *rawTX // optional raw-frame upstream transmit (GAMEBOND_RAW_TX)
 	fastShards []chan fastJob // upstream UDP writers, one per flow shard; nil relays inline
 	dhcpForwarded       atomic.Uint64
 	dhcp                dhcpServer
@@ -363,6 +365,11 @@ func New(cfg Config) (*Gateway, error) {
 	g.done.Add(1)
 	go g.pumpOut(ctx)
 	g.startFastWorkers(ctx)
+	if rt, err := newRawTXFromEnv(); err != nil {
+		log.Printf("l2gw: raw tx disabled: %v", err)
+	} else {
+		g.rawTX = rt
+	}
 	if cfg.IPv6Address.IsValid() {
 		g.done.Add(1)
 		go g.periodicRouterAdvertisements(ctx.Done())

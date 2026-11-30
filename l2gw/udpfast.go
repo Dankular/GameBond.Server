@@ -162,6 +162,17 @@ func (g *Gateway) fastUDPUp(f []byte) bool {
 	m.last = time.Now()
 	m.mu.Unlock()
 	g.learnNeighbour(f)
+	if g.rawTX != nil {
+		if m.pubPort == 0 {
+			if la, ok := m.pc.LocalAddr().(*net.UDPAddr); ok {
+				m.pubPort = uint16(la.Port)
+			}
+		}
+		if m.pubPort != 0 && g.rawTX.send(m.pubPort, remote, f[42:14+total]) {
+			g.udpFastUp.Add(1)
+			return true
+		}
+	}
 	g.relayUp(m.pc, to, src, remote, f[42:14+total])
 	g.udpFastUp.Add(1)
 	return true

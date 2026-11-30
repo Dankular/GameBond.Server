@@ -28,6 +28,7 @@ type udpMapping struct {
 
 	mu     sync.Mutex
 	eps    map[netip.AddrPort]*gonet.UDPConn // remote address -> device-facing endpoint
+	pubPort uint16 // the public socket's local port, for raw transmit
 	fastTo map[netip.AddrPort]*net.UDPAddr   // remote address -> its socket address, for the fast path
 	devMAC [6]byte                           // the device's MAC, learned from its frames
 	macSet bool

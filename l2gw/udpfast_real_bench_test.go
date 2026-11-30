@@ -3,6 +3,7 @@ package l2gw
 import (
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -46,6 +47,10 @@ func BenchmarkFastUpReal(b *testing.B) {
 				got.Add(1)
 			}
 		}()
+	}
+	if os.Getenv("GAMEBOND_BENCH_RAW") == "1" { // raw-frame upstream transmit over lo, delivered locally
+		os.Setenv("GAMEBOND_RAW_TX", "lo,00:00:00:00:00:00,192.0.2.77")
+		defer os.Unsetenv("GAMEBOND_RAW_TX")
 	}
 	r := newTPRig(b, false)
 	var mu sync.Mutex
