@@ -1,0 +1,13 @@
+[Unit]
+Description=GameBond exit recovery watchdog (runs on sw01, restores unhealthy exits to known-good)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/gb-recovery/watchdog.py --config /etc/gb-recovery/exits.json
+Restart=always
+RestartSec=5
+# One unhealthy exit must never stop the loop; the script handles per-exit errors itself.
+
+[Install]
+WantedBy=multi-user.target
