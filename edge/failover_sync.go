@@ -52,6 +52,8 @@ type failoverStateSync struct {
 	applied       atomic.Uint64
 	rejected      atomic.Uint64
 	coalesced     atomic.Uint64
+	// live counts peer loops that currently hold an outbound connection; with none there is nobody to send to.
+	live atomic.Int32
 }
 
 type peerStateRevision struct {
@@ -102,6 +104,7 @@ func (s *failoverStateSync) Publish(state bond.SessionFailoverState) error {
 		return bond.ErrRecoveryState
 	}
 	state.Epoch = s.epoch
+	state.Sender.Repairs = trimRepairsToBudget(state.Sender.Repairs, failoverRepairBudget)
 	for _, out := range s.peers {
 		select {
 		case out <- state:
@@ -120,6 +123,10 @@ func (s *failoverStateSync) Publish(state bond.SessionFailoverState) error {
 	s.sent.Add(1)
 	return nil
 }
+
+// HasLivePeer reports whether any peer connection is up. Taking a snapshot copies the session's recovery state on
+// the packet loop, so the caller skips it when this is false.
+func (s *failoverStateSync) HasLivePeer() bool { return s.live.Load() > 0 }
 
 func (s *failoverStateSync) Applied() { s.applied.Add(1) }
 
@@ -168,11 +175,13 @@ func (s *failoverStateSync) peerLoop(addr netip.Addr, updates <-chan bond.Sessio
 			}
 			continue
 		}
+		s.live.Add(1)
 		var baseline *bond.SessionFailoverState
 		var lastFull time.Time
 		for {
 			select {
 			case <-s.ctx.Done():
+				s.live.Add(-1)
 				conn.Close()
 				return
 			case current := <-updates:
@@ -195,6 +204,7 @@ func (s *failoverStateSync) peerLoop(addr netip.Addr, updates <-chan bond.Sessio
 				}
 				_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 				if err := writeAll(conn, frame); err != nil {
+					s.live.Add(-1)
 					conn.Close()
 					goto reconnect
 				}
@@ -231,47 +241,6 @@ func (s *failoverStateSync) encodeState(state bond.SessionFailoverState) ([]byte
 	_, _ = mac.Write(payload)
 	copy(frame[12:44], mac.Sum(nil))
 	return frame, nil
-}
-
-func failoverStateDelta(previous, current bond.SessionFailoverState) bond.SessionFailoverState {
-	state := current
-	state.Full = false
-	state.BaseRevision = previous.Revision
-	state.Sender.Full = false
-	state.Sender.Flows = append([]bond.SendFlowState(nil), current.Sender.Flows...)
-	previousRepairs := make(map[bond.MissingPacket]bond.RepairEntryState, len(previous.Sender.Repairs))
-	for _, entry := range previous.Sender.Repairs {
-		previousRepairs[entry.Key] = entry
-	}
-	currentRepairs := make(map[bond.MissingPacket]struct{}, len(current.Sender.Repairs))
-	state.Sender.Repairs = nil
-	for _, entry := range current.Sender.Repairs {
-		currentRepairs[entry.Key] = struct{}{}
-		old, exists := previousRepairs[entry.Key]
-		if !exists || old.At != entry.At || old.Attempts != entry.Attempts || old.Sent != entry.Sent || old.Lost != entry.Lost || !bytesEqual(old.Payload, entry.Payload) {
-			entry.Payload = append([]byte(nil), entry.Payload...)
-			state.Sender.Repairs = append(state.Sender.Repairs, entry)
-		}
-	}
-	state.Sender.Removed = nil
-	for key := range previousRepairs {
-		if _, exists := currentRepairs[key]; !exists {
-			state.Sender.Removed = append(state.Sender.Removed, key)
-		}
-	}
-	return state
-}
-
-func bytesEqual(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func (s *failoverStateSync) acceptLoop() {

@@ -14,8 +14,11 @@ const DefaultMemoryLimitBytes = 900 << 20
 
 // DefaultGCPercent is applied when GOGC is not set. The live heap is small (about 50-80 MiB) but the forwarding
 // path allocates tens of MiB per second, so the stock 100% setting ran a collection about every 0.8 s on the
-// 1-vCPU IONOS exit. 400% runs it a few times less often; the soft memory limit still caps the heap.
-const DefaultGCPercent = 400
+// 1-vCPU IONOS exit. 400% ran it less often but let the heap swing to about 800 MiB of the 1 GiB cgroup (live heap
+// ~100 MiB), so the soft limit was always close. The allocation churn itself was the failover snapshot (fixed in
+// failover_delta.go and Sender.SnapshotState), after which 200% costs a collection every several seconds and keeps
+// the heap near 300 MiB.
+const DefaultGCPercent = 200
 
 // ApplyMemoryLimit sets the GC target and the soft memory limit and returns the limit. An explicit GOGC or
 // GOMEMLIMIT wins.

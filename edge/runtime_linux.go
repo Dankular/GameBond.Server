@@ -689,7 +689,7 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 				dataAt = now
 			}
 			lastData = packets
-			if exitServing(servedAt, now) && !dataAt.IsZero() && now.Sub(dataAt) <= 250*time.Millisecond && !now.Before(nextStateSync) {
+			if exitServing(servedAt, now) && !dataAt.IsZero() && now.Sub(dataAt) <= 250*time.Millisecond && !now.Before(nextStateSync) && stateSync.HasLivePeer() {
 				stateRevision++
 				state, snapshotErr := engine.SnapshotFailoverState(now, stateRevision)
 				if snapshotErr == nil {
