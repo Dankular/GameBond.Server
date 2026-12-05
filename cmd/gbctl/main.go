@@ -2,6 +2,7 @@
 // GameBond.Core (heal, exitops, hostforward, recovery) and in this module's backbone package.
 //
 //	gbctl node join      plan adding a node to the backbone mesh (dry run unless -out is given)
+//	gbctl node apply     apply a saved join plan to the live mesh members and start the new node
 //	gbctl deploy         roll an image out to an exit with watchdog pause, bridge guard and rollback
 //	gbctl role           run the standby role arbiter on this host
 //	gbctl cleanup        remove stale configs/images on an exit (dry run unless -apply)
@@ -35,13 +36,15 @@ func main() {
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	if cmd == "node" {
-		if len(args) < 1 || args[0] != "join" {
+		if len(args) < 1 || (args[0] != "join" && args[0] != "apply") {
 			usage()
 		}
-		cmd, args = "node-join", args[1:]
+		cmd, args = "node-"+args[0], args[1:]
 	}
 	var err error
 	switch cmd {
+	case "node-apply":
+		err = nodeApply(args)
 	case "node-join":
 		err = nodeJoin(args)
 	case "deploy":
@@ -64,7 +67,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: gbctl node join|deploy|role|cleanup|recover|host-forward [flags]")
+	fmt.Fprintln(os.Stderr, "usage: gbctl node join|node apply|deploy|role|cleanup|recover|host-forward [flags]")
 	os.Exit(2)
 }
 
@@ -272,4 +275,152 @@ func hostForward(args []string) error {
 	res, err := r.Reconcile(context.Background(), *dry)
 	fmt.Printf("changed=%t flushed=%d %s\n", res.Changed, res.Flushed, res.Detail)
 	return err
+}
+
+// invNode is one mesh member in the inventory file. Members with Apply=false (sw01) are only read for planning.
+type invNode struct {
+	Name           string   `json:"name"`
+	IP             string   `json:"ip"`
+	SSH            string   `json:"ssh"`
+	SSHArgs        string   `json:"ssh_args"`
+	Container      string   `json:"container"`
+	Config         string   `json:"config"`
+	AlsoConfigs    []string `json:"also_configs"`
+	FirewallScript string   `json:"firewall_script"`
+	FirewallUnit   string   `json:"firewall_unit"`
+	MembersFile    string   `json:"members_file"`
+	Start          string   `json:"start"` // new node only: shell command that starts its container
+	Apply          bool     `json:"apply"`
+}
+
+// nodeApply applies a plan written by `node join -out` to the live members (one at a time, with backups and
+// rollback), starts the new node and waits for BGP from every member.
+func nodeApply(args []string) error {
+	fs := flag.NewFlagSet("node apply", flag.ExitOnError)
+	name := fs.String("name", "", "new node name")
+	planDir := fs.String("plan", "", "directory written by `node join -out`")
+	invPath := fs.String("inventory", "", "inventory JSON: {\"nodes\":[...]} including the new node")
+	dry := fs.Bool("dry-run", false, "show what would change; touch nothing")
+	fs.Parse(args)
+	raw, err := os.ReadFile(*invPath)
+	if err != nil {
+		return err
+	}
+	var inv struct {
+		Nodes []invNode `json:"nodes"`
+	}
+	if err := json.Unmarshal(raw, &inv); err != nil {
+		return err
+	}
+	var newNode *invNode
+	for i := range inv.Nodes {
+		if inv.Nodes[i].Name == *name {
+			newNode = &inv.Nodes[i]
+		}
+	}
+	if newNode == nil {
+		return fmt.Errorf("inventory has no node %q", *name)
+	}
+	newHost := hostFor(newNode.SSH, newNode.SSHArgs)
+	ctx := context.Background()
+	// the new node's broker attachment: identity from its session, token from its secrets
+	cfgRaw, err := newHost.Run(ctx, "cat "+newNode.Config, nil, 30*time.Second)
+	if err != nil {
+		return err
+	}
+	var nc struct {
+		Session string `json:"session"`
+		Prov    struct {
+			ExitID string `json:"exit_id"`
+		} `json:"provisioning"`
+		BB struct {
+			Peers []struct {
+				PrivateKeyFile string `json:"private_key_file"`
+			} `json:"peers"`
+		} `json:"exit_backbone"`
+	}
+	if err := json.Unmarshal(cfgRaw, &nc); err != nil {
+		return err
+	}
+	if len(nc.BB.Peers) == 0 {
+		return fmt.Errorf("%s config has no exit_backbone peers: install its config first", *name)
+	}
+	tokPath := filepath.ToSlash(filepath.Join(filepath.Dir(newNode.Config), "..", "secrets", "backbone", "segment-attachment.token"))
+	tok, err := newHost.Run(ctx, "cat "+tokPath, nil, 30*time.Second)
+	if err != nil {
+		return err
+	}
+	member := map[string]any{
+		"identity":       "exit-" + nc.Prov.ExitID + "-session-" + nc.Session,
+		"token_hex":      strings.TrimSpace(string(tok)),
+		"mobility_group": "home-exit-mesh",
+		"vlan":           map[string]any{},
+	}
+	var changes []exitops.JoinChange
+	type verify struct {
+		host      exitops.Host
+		container string
+		neighbor  string
+		name      string
+	}
+	var verifies []verify
+	for _, n := range inv.Nodes {
+		if n.Name == *name || !n.Apply {
+			continue
+		}
+		pr, err := os.ReadFile(filepath.Join(*planDir, n.Name+".json"))
+		if err != nil {
+			return fmt.Errorf("plan has no %s.json: %w", n.Name, err)
+		}
+		var pc struct {
+			Peers []map[string]any `json:"peers"`
+		}
+		if err := json.Unmarshal(pr, &pc); err != nil {
+			return err
+		}
+		var add []map[string]any
+		neighbor := ""
+		for _, p := range pc.Peers {
+			if p["id"] == *name {
+				add = append(add, p)
+				if ips, ok := p["allowed_ips"].([]any); ok && len(ips) > 0 {
+					neighbor = strings.TrimSuffix(fmt.Sprint(ips[0]), "/32")
+				}
+			}
+		}
+		if len(add) == 0 || neighbor == "" {
+			return fmt.Errorf("plan gives %s no peer for %s", n.Name, *name)
+		}
+		h := hostFor(n.SSH, n.SSHArgs)
+		c := exitops.JoinChange{Name: n.Name, Host: h, ConfigPath: n.Config, Container: n.Container, AlsoConfigs: n.AlsoConfigs,
+			FirewallScript: n.FirewallScript, FirewallUnit: n.FirewallUnit, AllowIP: newNode.IP, AddPeers: add}
+		if n.MembersFile != "" {
+			c.MembersFile, c.AddMember = n.MembersFile, member
+		}
+		changes = append(changes, c)
+		verifies = append(verifies, verify{h, n.Container, neighbor, n.Name})
+	}
+	logf := func(f string, a ...any) { fmt.Println(fmt.Sprintf(f, a...)) }
+	if err := exitops.ApplyJoin(ctx, changes, exitops.JoinOptions{DryRun: *dry, Logf: logf}); err != nil {
+		return err
+	}
+	if *dry {
+		fmt.Println("dry run: nothing changed")
+		return nil
+	}
+	start := newNode.Start
+	if start == "" {
+		start = "docker restart " + newNode.Container
+	}
+	logf("%s: starting", *name)
+	if _, err := newHost.Run(ctx, start, nil, 180*time.Second); err != nil {
+		return err
+	}
+	for _, v := range verifies {
+		if err := exitops.WaitBGP(ctx, v.host, v.container, v.neighbor, 150*time.Second, nil); err != nil {
+			return fmt.Errorf("%s: %w", v.name, err)
+		}
+		logf("%s: BGP established with %s (%s)", v.name, *name, v.neighbor)
+	}
+	return nil
 }
