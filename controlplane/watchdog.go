@@ -112,6 +112,41 @@ func (s *Server) Run(cfg WatchdogConfig, stop <-chan struct{}, logf func(string,
 	}
 }
 
+// Healer is a self-repair step the control plane drives on a timer. Tick does one throttled pass and returns a
+// one-line message when it repaired (or failed to repair) something, and "" when there was nothing to do.
+type Healer interface {
+	Tick(now time.Time) string
+}
+
+// AddHealer registers a healer for RunHealers. Call it before RunHealers starts.
+func (s *Server) AddHealer(h Healer) {
+	s.mu.Lock()
+	s.healers = append(s.healers, h)
+	s.mu.Unlock()
+}
+
+// RunHealers drives every registered healer until stop is closed. It runs apart from the primary watchdog: repair
+// of the host around an exit must work on a standby host, with no applier, and while the watchdog is paused.
+func (s *Server) RunHealers(interval time.Duration, stop <-chan struct{}, logf func(string, ...any)) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case now := <-ticker.C:
+			s.mu.Lock()
+			hs := append([]Healer(nil), s.healers...)
+			s.mu.Unlock()
+			for _, h := range hs {
+				if msg := h.Tick(now); msg != "" {
+					logf("heal: %s", msg)
+				}
+			}
+		}
+	}
+}
+
 // reconcile retries the apply for exits that missed a promotion (their host was down), at most every 10 s.
 func (s *Server) reconcile(now time.Time) {
 	s.mu.Lock()

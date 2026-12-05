@@ -7,11 +7,29 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Dankular/GameBond.Server/controlplane"
+	"github.com/Dankular/GameBond.Server/hostforward"
 )
+
+// ports parses "4433,8443" into port numbers; bad entries are fatal so a typo cannot silently forward a port.
+func ports(flagName, s string) []int {
+	var out []int
+	for _, f := range strings.Split(s, ",") {
+		if f = strings.TrimSpace(f); f == "" {
+			continue
+		}
+		p, err := strconv.Atoi(f)
+		if err != nil || p < 1 || p > 65535 {
+			log.Fatalf("-%s: %q is not a port", flagName, f)
+		}
+		out = append(out, p)
+	}
+	return out
+}
 
 func main() {
 	listen := flag.String("listen", "127.0.0.1:8480", "API listen address (keep it private)")
@@ -26,6 +44,11 @@ func main() {
 	self := flag.String("self", "", "exit ID running beside this watchdog; when set the watchdog only ever promotes that exit")
 	healthTimeout := flag.Duration("health-timeout", 8*time.Second, "bound for one exit health probe; a hung host fails it")
 	grace := flag.Duration("watch-grace", 120*time.Second, "no automatic promotion this long after start (host reboots bring the control plane up before the exits)")
+	hostForward := flag.String("host-forward", "", "exit container name on this host; keep the host's reverse-forward rules (every unused public port into that container) correct, repairing them after a container is recreated")
+	hostForwardTCP := flag.String("host-forward-keep-tcp", "", "extra TCP ports the host keeps (comma-separated), besides the ones it listens on")
+	hostForwardUDP := flag.String("host-forward-keep-udp", "", "extra UDP ports the host keeps (comma-separated)")
+	hostForwardDry := flag.Bool("host-forward-dry-run", false, "only log what host-forward would repair")
+	healInterval := flag.Duration("heal-interval", 5*time.Second, "how often the self-repair steps run")
 	flag.Parse()
 	token, err := os.ReadFile(*tokenFile)
 	if err != nil {
@@ -51,6 +74,12 @@ func main() {
 		go server.Run(controlplane.WatchdogConfig{Interval: *watchInterval, Failures: *watchFailures, Cooldown: *watchCooldown, Enforce: *enforce, Self: *self, Grace: *grace}, make(chan struct{}), log.Printf)
 		log.Printf("watchdog on (enforce=%t, %s x%d, cooldown %s)", *enforce, *watchInterval, *watchFailures, *watchCooldown)
 	}
+	if *hostForward != "" {
+		server.AddHealer(&hostforward.Reconciler{Container: *hostForward, Run: hostforward.ExecRunner{}, Timeout: 30 * time.Second,
+			ExtraExcludeTCP: ports("host-forward-keep-tcp", *hostForwardTCP), ExtraExcludeUDP: ports("host-forward-keep-udp", *hostForwardUDP), DryRun: *hostForwardDry})
+		log.Printf("host-forward reconcile on (container=%s dry-run=%t)", *hostForward, *hostForwardDry)
+	}
+	go server.RunHealers(*healInterval, make(chan struct{}), log.Printf)
 	log.Printf("controlplane listening on %s (applier=%t)", *listen, applier != nil)
 	srv := &http.Server{Addr: *listen, Handler: server.Handler(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 2 * time.Minute}
 	log.Fatal(srv.ListenAndServe())

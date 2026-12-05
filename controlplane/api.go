@@ -37,10 +37,11 @@ type Server struct {
 	pausedUntil   time.Time
 	lastReconcile time.Time
 	// segments holds the latest client-declared segment-state per segment id; segMod tracks file mtimes.
-	segments map[string]segmentState
-	segMod   map[string]time.Time
-	started       time.Time
-	loadedMod     time.Time
+	segments  map[string]segmentState
+	segMod    map[string]time.Time
+	started   time.Time
+	loadedMod time.Time
+	healers   []Healer
 }
 
 // Event records one plan or apply for the audit trail.
