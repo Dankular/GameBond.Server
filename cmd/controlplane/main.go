@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/Dankular/GameBond.Server/controlplane"
-	"github.com/Dankular/GameBond.Server/hostforward"
+	"github.com/Dankular/GameBond.Core/hostforward"
 )
 
 // ports parses "4433,8443" into port numbers; bad entries are fatal so a typo cannot silently forward a port.

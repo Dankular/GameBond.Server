@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"path/filepath"
+	"path"
 	"regexp"
 	"strings"
 )
@@ -175,7 +175,7 @@ func (c Config) Validate() error {
 
 func validPrivateKeyPath(value string) bool {
 	const root = "/run/secrets/gamebond-backbone/"
-	return strings.HasPrefix(value, root) && filepath.Clean(value) == value && !strings.Contains(value[len(root):], "..")
+	return strings.HasPrefix(value, root) && path.Clean(value) == value && !strings.Contains(value[len(root):], "..")
 }
 
 func validWireGuardKey(value string) bool {
