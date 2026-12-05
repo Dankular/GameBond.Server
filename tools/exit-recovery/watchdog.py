@@ -41,7 +41,11 @@ class Exit:
         self.service = raw.get("service", "server")
         self.compose_files = raw.get("compose_files", ["compose.yaml"])
         self.config = raw["config"]  # path relative to workdir
-        self.guard = raw.get("guard", "")  # JSON path that must be non-empty in a config worth keeping, e.g. l2.bridge
+        # Roles change at runtime (the control plane promotes and demotes exits), so a config is only worth keeping as
+        # known-good when it is the exit's normal role: provisioning.mode == default_mode and the guard path is set
+        # (l2.bridge for a primary, l2.segment_remote_address for a passthrough standby).
+        self.default_mode = raw.get("default_mode", "")
+        self.guard = raw.get("guard", "")
         self.failed = 0
         self.healthy_since = None
         self.recoveries = []
@@ -59,11 +63,13 @@ def decide(failed, locked, recoveries, now, failures, max_recoveries, window):
     return "recover"
 
 
-def config_ok(data, guard):
-    """A config is worth keeping as known-good if it parses and still has its guarded key (the L2 bridge)."""
+def config_ok(data, guard, default_mode=""):
+    """A config is worth keeping as known-good if it parses, is in the exit's default role and has its guarded key."""
     try:
         doc = json.loads(data)
     except (ValueError, TypeError):
+        return False
+    if default_mode and (doc.get("provisioning") or {}).get("mode") != default_mode:
         return False
     if not guard:
         return True
@@ -115,7 +121,7 @@ def snapshot_dir(cfg, ex):
 def take_snapshot(ex, cfg):
     env = fetch(ex, "deploy.env", cfg)
     conf = fetch(ex, ex.config, cfg)
-    if not env or not conf or not config_ok(conf, ex.guard):
+    if not env or not conf or not config_ok(conf, ex.guard, ex.default_mode):
         log.warning("%s: not snapshotting (env or config missing, or guarded key absent)", ex.name)
         return False
     d = snapshot_dir(cfg, ex)
@@ -147,7 +153,7 @@ def recover(ex, cfg, dry_run):
     compose = "docker compose --project-name %s --env-file %s/deploy.env %s up -d --no-deps --force-recreate %s" % (
         ex.project, ex.workdir, files, ex.service)
     if dry_run:
-        log.info("%s: DRY RUN would pause %s, restore known-good env+config, run: %s", ex.name,
+        log.info("%s: DRY RUN would pause %s, restore known-good env (then config if needed), run: %s", ex.name,
                  ",".join(cfg["pause_units"]), compose)
         return True
     paused = []
@@ -156,15 +162,20 @@ def recover(ex, cfg, dry_run):
             if run_ssh(ex, "systemctl is-active --quiet %s" % unit, 15).returncode == 0:
                 run_ssh(ex, "systemctl stop %s" % unit, 30)
                 paused.append(unit)
-        remote_put(ex, "deploy.env", (d / "deploy.env").read_bytes(), cfg)
-        remote_put(ex, ex.config, (d / "config.json").read_bytes(), cfg)
-        run_ssh(ex, "cd %s && %s" % (ex.workdir, compose), 120)
-        deadline = time.time() + cfg["recover_wait"]
-        while time.time() < deadline:
-            if healthy(ex, cfg):
-                log.info("%s: recovered", ex.name)
-                return True
-            time.sleep(3)
+        # Step 1: put back the image/env only. The live config may be in a role the control plane chose on purpose.
+        # Step 2, only if that did not help: put back the default-role config too.
+        for step_name, put_config in (("image+env", False), ("image+env+config", True)):
+            remote_put(ex, "deploy.env", (d / "deploy.env").read_bytes(), cfg)
+            if put_config:
+                remote_put(ex, ex.config, (d / "config.json").read_bytes(), cfg)
+            run_ssh(ex, "cd %s && %s" % (ex.workdir, compose), 120)
+            deadline = time.time() + cfg["recover_wait"]
+            while time.time() < deadline:
+                if healthy(ex, cfg):
+                    log.info("%s: recovered after restoring %s", ex.name, step_name)
+                    return True
+                time.sleep(3)
+            log.warning("%s: still unhealthy after restoring %s", ex.name, step_name)
         log.error("%s: still unhealthy after recovery", ex.name)
         return False
     finally:

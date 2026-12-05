@@ -20,6 +20,14 @@ class ConfigOk(unittest.TestCase):
         self.assertFalse(w.config_ok("not json", "l2.bridge"))
         self.assertTrue(w.config_ok(bad, ""))
 
+    def test_default_mode(self):
+        primary = json.dumps({"provisioning": {"mode": "primary"}, "l2": {"bridge": {"a": 1}}})
+        standby = json.dumps({"provisioning": {"mode": "passthrough"}, "l2": {"segment_remote_address": "10.79.0.1:1"}})
+        self.assertTrue(w.config_ok(primary, "l2.bridge", "primary"))
+        self.assertFalse(w.config_ok(standby, "l2.bridge", "primary"))
+        self.assertTrue(w.config_ok(standby, "l2.segment_remote_address", "passthrough"))
+        self.assertFalse(w.config_ok(primary, "l2.segment_remote_address", "passthrough"))
+
 class Lock(unittest.TestCase):
     def test_ttl_and_all(self):
         with tempfile.TemporaryDirectory() as d:
