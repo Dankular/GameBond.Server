@@ -64,7 +64,10 @@ const pages = {
     const s = (await api("status")).data, gateway = (await api("gateway/status")).data, clock = gateway.clock || {}, t = s.transport, paths = t.paths || [], up = paths.filter((p) => p.healthy).length;
     const l2 = s.config.layer2 || { enabled: false }, capabilities = Object.entries(s.layer2_capabilities || {});
     if (active()) $("notice").replaceChildren(...(up < paths.length ? [h("div", { class: "notice" }, h("b", {}, up ? "Degraded" : "No client connected"), `${up} of ${paths.length} uplinks healthy.`)] : []));
-    return [h("h2", {}, "Status"), h("h3", {}, "System"), kv([["Version", s.version], ["Process ID", s.pid], ["Observed", s.observed_at], ["Bonding mode", s.config.bonding_mode ? "enabled" : "disabled"], ["Tunnel MTU", s.config.mtu]]),
+    const tile = (label, value, unit, cls = "") => h("div", { class: "tile " + cls }, h("small", {}, label), h("b", {}, String(value), unit ? h("i", {}, unit) : ""));
+    const rtts = paths.map((x) => x.rtt_ms).filter((v) => v != null), jit = paths.map((x) => x.rtt_jitter_ms).filter((v) => v != null), avg = (a) => a.length ? (a.reduce((x, y) => x + y, 0) / a.length).toFixed(1) : "—";
+    const tiles = h("div", { class: "tiles" }, tile("Uplinks healthy", `${up}/${paths.length}`, "", up === paths.length ? "ok" : "bad"), tile("Latency", avg(rtts), "ms"), tile("Jitter", avg(jit), "ms"), tile("Dropped", (s.packets.wrong_tunnel_address || 0) + (s.packets.no_path_drops || 0) + (s.packets.malformed || 0), "pkts"));
+    return [h("h2", {}, "Status"), tiles, h("h3", {}, "System"), kv([["Version", s.version], ["Process ID", s.pid], ["Observed", s.observed_at], ["Bonding mode", s.config.bonding_mode ? "enabled" : "disabled"], ["Tunnel MTU", s.config.mtu]]),
       h("h3", {}, "Host clock"), kv([["NTP enabled", clock.ntp_enabled == null ? "unknown" : clock.ntp_enabled ? "yes" : "no"], ["Synchronized", clock.synchronized == null ? "unknown" : clock.synchronized ? "yes" : "no"], ["Timezone", clock.timezone || "—"], ["Status", clock.error || gateway.error || (gateway.available === false ? "Gateway status unavailable" : "—")]]),
       h("h3", {}, "Tunnel"), kv([["Uplinks healthy", `${up} / ${paths.length}`], ["Client tunnel address", s.config.client_tunnel_ip], ["Listening", s.config.bind.map((b) => b.join(":")).join(", ")],
         ["Dropped (wrong address)", s.packets.wrong_tunnel_address], ["Dropped (no path)", s.packets.no_path_drops], ["Malformed", s.packets.malformed]]),
@@ -235,10 +238,22 @@ function drawBw(cv, info, active = () => true) {
       const t = response.data.transport, tx = t.paths.reduce((a, p) => a + p.wire_tx_bytes, 0), rx = t.paths.reduce((a, p) => a + p.wire_rx_bytes, 0), now = performance.now();
       if (last) { const dt = (now - last.now) / 1000; history.push([(tx - last.tx) * 8 / dt / 1e6, (rx - last.rx) * 8 / dt / 1e6]); if (history.length > 120) history.shift(); }
       last = { tx, rx, now };
-      const max = Math.max(1, ...history.flat()), css = getComputedStyle(document.body);
-      ctx.clearRect(0, 0, cv.width, cv.height);
-      [[0, "#d9534f"], [1, "#0069d6"]].forEach(([i, color]) => { ctx.strokeStyle = color; ctx.beginPath(); history.forEach((p, x) => { const px = x * cv.width / 120, py = cv.height - 4 - p[i] / max * (cv.height - 12); x ? ctx.lineTo(px, py) : ctx.moveTo(px, py); }); ctx.stroke(); });
-      ctx.fillStyle = css.color; ctx.fillText(max.toFixed(2) + " Mbit/s", 4, 12);
+      const css = getComputedStyle(document.body), dpr = devicePixelRatio || 1, W = cv.clientWidth || 900, H = cv.clientHeight || 200;
+      if (cv.width !== W * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+      const max = Math.max(1, ...history.flat()) * 1.15, L = 8, R = 8, T = 24, B = 8, pw = W - L - R, ph = H - T - B, N = 120;
+      const gx = (x) => L + x / (N - 1) * pw, gy = (v) => T + ph - v / max * ph;
+      ctx.font = "11px system-ui,sans-serif"; ctx.lineWidth = 1;
+      for (let i = 0; i <= 4; i++) { const y = T + ph * i / 4; ctx.strokeStyle = css.color + "22"; ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(W - R, y); ctx.stroke(); ctx.fillStyle = "#8a949c"; ctx.fillText((max * (1 - i / 4)).toFixed(max < 10 ? 1 : 0) + " Mbit/s", L + 2, y - 3); }
+      const off = N - history.length;
+      [[1, "#f6821f", "Download"], [0, "#8e6fd6", "Upload"]].forEach(([i, color, name], n) => {
+        const pts = history.map((p, x) => [gx(x + off), gy(p[i])]); if (pts.length < 2) return;
+        const curve = (move) => { move ? ctx.moveTo(...pts[0]) : ctx.lineTo(...pts[0]); for (let k = 0; k < pts.length - 1; k++) { const p0 = pts[k - 1] || pts[k], p1 = pts[k], p2 = pts[k + 1], p3 = pts[k + 2] || p2; ctx.bezierCurveTo(p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6, p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6, p2[0], p2[1]); } };
+        const g = ctx.createLinearGradient(0, T, 0, T + ph); g.addColorStop(0, color + "cc"); g.addColorStop(1, color + "05");
+        ctx.fillStyle = g; ctx.beginPath(); ctx.moveTo(pts[0][0], T + ph); curve(false); ctx.lineTo(pts.at(-1)[0], T + ph); ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = color; ctx.lineWidth = 1.8; ctx.lineJoin = "round"; ctx.beginPath(); curve(true); ctx.stroke(); ctx.lineWidth = 1;
+        ctx.fillStyle = color; ctx.beginPath(); ctx.arc(...pts.at(-1), 3.5, 0, 7); ctx.fill(); ctx.fillText("● " + name, W - R - 150 + n * 80, 14);
+      });
       const p = history[history.length - 1] || [0, 0]; info.textContent = `Upload ${p[0].toFixed(2)} Mbit/s (red) · Download ${p[1].toFixed(2)} Mbit/s (blue) — from the server's view: TX is toward the client.`;
     } catch (error) {
       if (active() && cv.isConnected && error.message !== "login required") info.textContent = "Unavailable: " + error.message;
