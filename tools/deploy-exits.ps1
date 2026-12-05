@@ -5,7 +5,9 @@ param(
     [switch]$ConfigureGateway,
     [string[]]$GatewayRoutes = @(),
     [ValidateSet('IONOS', 'Apps', 'sw01')]
-    [string]$PrimaryExit = 'sw01'
+    [string]$PrimaryExit = 'sw01',
+    # Print what would change (compose files, image, guarded config) and touch nothing on the exit.
+    [switch]$DryRun
 )
 
 $ErrorActionPreference = 'Stop'
@@ -216,6 +218,63 @@ gateway_enabled = bool(gateway_file)
 gateway_plan = json.loads(pathlib.Path(gateway_file).read_text(encoding="utf-8")) if gateway_enabled else None
 if backbone_enabled:
     compose += ["-f", overlay_target]
+
+# Deploy and rollback must use the compose files the live container was created with. The hand-run ionos exit
+# uses compose.backbone.legacy.yaml; leaving it out crash-loops the exit (2026-12-05). Without -EnableBackbone the
+# live set is reused as is.
+def live_compose_files():
+    try:
+        out = subprocess.check_output(["docker", "inspect", container, "--format",
+                                       '{{index .Config.Labels "com.docker.compose.project.config_files"}}'],
+                                      text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        return []
+    return [p for p in out.split(",") if p and os.path.exists(p)]
+
+live_files = live_compose_files()
+if live_files and not backbone_enabled:
+    compose = ["docker", "compose", "--project-name", project, "--env-file", env_file]
+    for live_file in live_files:
+        compose += ["-f", live_file]
+
+# Configs that must keep their L2 bridge block through a deploy; copies are kept for rollback.
+config_backups = {}
+for guarded_path in (os.path.join(work, "configs", "server.json"), os.path.join(work, "configs", "local-server.json")):
+    if os.path.exists(guarded_path):
+        guarded_data = pathlib.Path(guarded_path).read_bytes()
+        config_backups[guarded_path] = (guarded_data, os.stat(guarded_path), b'"bridge"' in guarded_data)
+
+def restore_dropped_bridges():
+    restored = False
+    for path, (data, old_stat, had_bridge) in config_backups.items():
+        if had_bridge and b'"bridge"' not in pathlib.Path(path).read_bytes():
+            write_atomic(path, data, old_stat)
+            print("RESTORED_CONFIG: " + path + " (deploy dropped the bridge block)")
+            restored = True
+    return restored
+
+if os.environ.get("GB_DRY_RUN"):
+    image_present = subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL).returncode == 0
+    print("DRY_RUN compose command: " + " ".join(compose[2:]))
+    print("DRY_RUN live compose files: " + (", ".join(live_files) or "(container not found)"))
+    print("DRY_RUN image present on host: " + str(image_present))
+    for path, (data, old_stat, had_bridge) in config_backups.items():
+        print("DRY_RUN guarded config " + path + ": bridge block " + ("present" if had_bridge else "absent"))
+    try:
+        print("DRY_RUN current env image: " + [l for l in pathlib.Path(env_file).read_text().splitlines()
+                                                if l.startswith("GAMEBOND_IMAGE=")][0])
+    except Exception:
+        pass
+    for leftover in (auth_file, backbone_file, overlay_file, firewall_file, unit_file, gateway_file):
+        if leftover:
+            try:
+                os.unlink(leftover)
+            except OSError:
+                pass
+    print(json.dumps({"host": name, "image": image, "image_id": "dry-run", "health": "dry-run"}))
+    sys.exit(0)
+
 auth_dir = tempfile.mkdtemp(prefix="gb-registry-")
 old_env = None
 changed_env = False
@@ -445,6 +504,9 @@ try:
     current = json.loads(subprocess.check_output(["docker", "inspect", container_id], text=True))[0]
     if current["Config"]["Image"] != image:
         raise RuntimeError("running container image does not match requested image")
+    for path, (data, old_stat, had_bridge) in config_backups.items():
+        if had_bridge and b'"bridge"' not in pathlib.Path(path).read_bytes():
+            raise RuntimeError("deploy dropped the bridge block from " + path)
     print(json.dumps({"host": name, "image": image, "image_id": current["Image"], "health": health}))
 except Exception as error:
     print("DEPLOY_ERROR: " + repr(error))
@@ -457,7 +519,12 @@ except Exception as error:
                 print("CONTAINER_LOG: " + line[:1200])
         except Exception as log_error:
             print("CONTAINER_LOG_ERROR: " + repr(log_error))
-    if (changed_env and old_env is not None) or (changed_backbone and old_config is not None) or changed_firewall or changed_gateway:
+    bridge_restored = False
+    try:
+        bridge_restored = restore_dropped_bridges()
+    except Exception as restore_error:
+        print("ROLLBACK_CONFIG_ERROR: " + repr(restore_error))
+    if bridge_restored or (changed_env and old_env is not None) or (changed_backbone and old_config is not None) or changed_firewall or changed_gateway:
         try:
             if changed_env and old_env is not None:
                 write_atomic(env_file, old_env, os.stat(env_file))
@@ -494,8 +561,18 @@ except Exception as error:
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run(rollback_compose + ["up", "-d", "--no-deps", "--force-recreate", service], cwd=work,
                            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
+            rollback_health = "unknown"
+            for _ in range(30):
+                time.sleep(2)
+                rolled = subprocess.run(["docker", "inspect", container, "--format",
+                                         "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}"],
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
+                rollback_health = rolled or "missing"
+                if rollback_health == "healthy":
+                    break
+            print("ROLLBACK_HEALTH: " + rollback_health)
+        except Exception as rollback_error:
+            print("ROLLBACK_ERROR: " + repr(rollback_error))
     raise
 finally:
     for path in (auth_file, backbone_file, overlay_file, firewall_file, unit_file, gateway_file):
@@ -603,6 +680,7 @@ try {
         $remoteAuth = "/tmp/gb-registry-$nonce.json"
         Copy-ToNode $node $AuthLocal $remoteAuth
 
+        $dryEnv = if ($DryRun) { 'GB_DRY_RUN=1' } else { '' }
         $remoteConfig = ''
         $remoteOverlay = ''
         $remoteConfigPath = ''
@@ -633,11 +711,14 @@ try {
         }
 
         $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($RemoteDeployCode))
-        $remoteCommand = "printf '%s' '$payload' | base64 -d | python3 - '$($node.Name)' '$($node.Project)' '$($node.WorkDir)' '$($node.Service)' '$($node.Container)' '$remoteAuth' '$Image' '$remoteConfigPath' '$remoteConfig' '$remoteOverlay' '$remoteFirewall' '$remoteFirewallUnit' '$remoteGateway'"
+        $remoteCommand = "printf '%s' '$payload' | base64 -d | $dryEnv python3 - '$($node.Name)' '$($node.Project)' '$($node.WorkDir)' '$($node.Service)' '$($node.Container)' '$remoteAuth' '$Image' '$remoteConfigPath' '$remoteConfig' '$remoteOverlay' '$remoteFirewall' '$remoteFirewallUnit' '$remoteGateway'"
         $output = Invoke-Plink $node $remoteCommand
         $summaryLine = @($output -split "`r?`n" | Where-Object { $_.Trim().StartsWith('{') } | Select-Object -Last 1)
         if (-not $summaryLine) { throw "$($node.Name) deploy did not return a summary: $output" }
         $summary = $summaryLine[0] | ConvertFrom-Json
+        if ($DryRun -or $output -match 'RESTORED_CONFIG|ROLLBACK_') {
+            ($output -split "`r?`n") | Where-Object { $_ -match '^(DRY_RUN|RESTORED_CONFIG|ROLLBACK_|DEPLOY_ERROR|CONTAINER_LOG)' } | ForEach-Object { Write-Host "  $_" }
+        }
         $DeployResults += $summary
         Write-Host "$($summary.host): $($summary.image) ($($summary.health))"
     }
