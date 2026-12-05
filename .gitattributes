@@ -1,0 +1,4 @@
+# Scripts that run on Linux hosts must keep LF endings whatever the checkout platform.
+tools/exit-recovery/** text eol=lf
+tools/exit-cleanup.py text eol=lf
+*.sh text eol=lf
