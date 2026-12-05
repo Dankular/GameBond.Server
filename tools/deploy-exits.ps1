@@ -7,7 +7,11 @@ param(
     [ValidateSet('IONOS', 'Apps', 'sw01')]
     [string]$PrimaryExit = 'sw01',
     # Print what would change (compose files, image, guarded config) and touch nothing on the exit.
-    [switch]$DryRun
+    [switch]$DryRun,
+    # Deploy only these exits (Name from the node table), in the order of the node table.
+    [string[]]$OnlyNodes = @(),
+    # Do not take the deploy lock on the sw01 recovery watchdog (tools/exit-recovery).
+    [switch]$NoRecoveryLock
 )
 
 $ErrorActionPreference = 'Stop'
@@ -253,12 +257,26 @@ def restore_dropped_bridges():
             restored = True
     return restored
 
+# Watchdogs that rewrite the exit's config when the exit looks unhealthy. A deploy restarts the exit, so they must be
+# paused for its duration: on 2026-12-05 the control-plane watchdog on ionos saw the restart, "promoted", and wrote
+# the passthrough config (no bridge, needs a token file that is not there) over server.json, so the exit crashed.
+WATCHDOG_UNITS = ("gamebond-controlplane", "gb-role-arbiter")
+paused_units = []
+
+def resume_watchdogs():
+    for unit in paused_units:
+        subprocess.run(["systemctl", "start", unit], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print("WATCHDOG_RESUMED: " + unit)
+
 if os.environ.get("GB_DRY_RUN"):
     image_present = subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL).returncode == 0
     print("DRY_RUN compose command: " + " ".join(compose[2:]))
     print("DRY_RUN live compose files: " + (", ".join(live_files) or "(container not found)"))
     print("DRY_RUN image present on host: " + str(image_present))
+    for unit in WATCHDOG_UNITS:
+        if subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0:
+            print("DRY_RUN would pause watchdog: " + unit)
     for path, (data, old_stat, had_bridge) in config_backups.items():
         print("DRY_RUN guarded config " + path + ": bridge block " + ("present" if had_bridge else "absent"))
     try:
@@ -274,6 +292,14 @@ if os.environ.get("GB_DRY_RUN"):
                 pass
     print(json.dumps({"host": name, "image": image, "image_id": "dry-run", "health": "dry-run"}))
     sys.exit(0)
+
+import atexit
+atexit.register(resume_watchdogs)
+for unit in WATCHDOG_UNITS:
+    if subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0:
+        subprocess.run(["systemctl", "stop", unit], check=True)
+        paused_units.append(unit)
+        print("WATCHDOG_PAUSED: " + unit)
 
 auth_dir = tempfile.mkdtemp(prefix="gb-registry-")
 old_env = None
@@ -584,6 +610,20 @@ finally:
     shutil.rmtree(auth_dir, ignore_errors=True)
 '@
 
+# The recovery watchdog on sw01 (tools/exit-recovery) restores unhealthy exits to their known-good state. A deploy
+# takes its lock so the two do not fight; the lock expires on its own if this script dies, and the watchdog then
+# recovers every exit.
+$RecoveryNode = @($Nodes | Where-Object Name -eq 'sw01')[0]
+$RecoveryLockTaken = $false
+if (-not $DryRun -and -not $NoRecoveryLock) {
+    try {
+        $lockOutput = Invoke-Plink $RecoveryNode 'if [ -d /var/lib/gb-recovery ]; then date +%s > /var/lib/gb-recovery/lock-all && echo locked; fi'
+        if ($lockOutput -match 'locked') { $RecoveryLockTaken = $true; Write-Host 'Recovery watchdog: deploy lock taken on sw01' }
+        else { Write-Warning 'Recovery watchdog not installed on sw01; deploying without it.' }
+    }
+    catch { Write-Warning "Could not reach the recovery watchdog on sw01: $($_.Exception.Message)" }
+}
+
 try {
     $GatewayPlanFiles = @{}
     $DeployNodes = @($Nodes)
@@ -669,6 +709,10 @@ try {
         # Bring the shared Layer 2 authority up before exits begin attaching to it.
         $DeployNodes = @($primaryNode) + @($Nodes | Where-Object Name -ne $PrimaryExit)
     }
+    if ($OnlyNodes.Count -gt 0) {
+        $DeployNodes = @($DeployNodes | Where-Object { $OnlyNodes -contains $_.Name })
+        if ($DeployNodes.Count -ne $OnlyNodes.Count) { throw "Unknown node in -OnlyNodes: $($OnlyNodes -join ',')" }
+    }
 
     # Apps is already authorized for the private Gitea registry. Stage its Docker
     # auth file only for the duration of this rollout; the script never prints it.
@@ -716,8 +760,8 @@ try {
         $summaryLine = @($output -split "`r?`n" | Where-Object { $_.Trim().StartsWith('{') } | Select-Object -Last 1)
         if (-not $summaryLine) { throw "$($node.Name) deploy did not return a summary: $output" }
         $summary = $summaryLine[0] | ConvertFrom-Json
-        if ($DryRun -or $output -match 'RESTORED_CONFIG|ROLLBACK_') {
-            ($output -split "`r?`n") | Where-Object { $_ -match '^(DRY_RUN|RESTORED_CONFIG|ROLLBACK_|DEPLOY_ERROR|CONTAINER_LOG)' } | ForEach-Object { Write-Host "  $_" }
+        if ($DryRun -or $output -match 'RESTORED_CONFIG|ROLLBACK_|WATCHDOG_') {
+            ($output -split "`r?`n") | Where-Object { $_ -match '^(DRY_RUN|RESTORED_CONFIG|ROLLBACK_|DEPLOY_ERROR|CONTAINER_LOG|WATCHDOG_)' } | ForEach-Object { Write-Host "  $_" }
         }
         $DeployResults += $summary
         Write-Host "$($summary.host): $($summary.image) ($($summary.health))"
@@ -731,6 +775,10 @@ try {
     $DeployResults | ConvertTo-Json -Depth 4
 }
 finally {
+    if ($RecoveryLockTaken) {
+        try { [void](Invoke-Plink $RecoveryNode 'rm -f /var/lib/gb-recovery/lock-all'); Write-Host 'Recovery watchdog: deploy lock released' }
+        catch { Write-Warning "Could not release the sw01 deploy lock (it expires on its own): $($_.Exception.Message)" }
+    }
     if (Test-Path -LiteralPath $AuthLocal) { Remove-Item -LiteralPath $AuthLocal -Force }
     if (Test-Path -LiteralPath $TempRoot) {
         Get-ChildItem -LiteralPath $TempRoot -File -Force | Remove-Item -Force
