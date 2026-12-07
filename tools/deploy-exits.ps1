@@ -41,6 +41,7 @@ $GatewayBridge = [ordered]@{
         # Only list a device here if it sits behind the client's L2 adapter: the exit stops answering it.
         [ordered]@{ mac = 'c0:15:1b:b2:80:ac'; ip = '10.78.0.10'; name = 'PS5'; client_dhcp = $true },
         [ordered]@{ mac = '1c:61:b4:39:88:e8'; ip = '10.78.0.11'; name = 'Archer'; client_dhcp = $true },
+        [ordered]@{ mac = '7c:e8:b1:28:da:54'; ip = '10.78.0.13'; name = 'govee-h6076'; client_dhcp = $true },
         [ordered]@{ mac = '9e:b8:14:e2:7d:98'; ip = '10.78.0.12'; name = 'Laptop' }
     )
 }

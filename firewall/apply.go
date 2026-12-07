@@ -52,7 +52,7 @@ type Manager struct {
 	cfg      Config
 	applied  bool
 	warnings []string
-	remote   *Remote // the remote-access VPN zone, nil when off
+	remote   *Remote              // the remote-access VPN zone, nil when off
 	blocks   map[string]time.Time // address -> when the block ends
 	now      func() time.Time
 }

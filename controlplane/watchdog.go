@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"fmt"
 	"strings"
 	"time"
 )
@@ -22,6 +23,96 @@ type WatchdogConfig struct {
 	// Grace suppresses promotion for this long after the control plane starts: after a host reboot the control
 	// plane is up before the exits are, and "primary not healthy yet" must not read as "primary dead".
 	Grace time.Duration
+	// Overload promotes a quieter exit when the primary stays overloaded (healthy, but saturated). Zero PSI and
+	// LoadPerCore disable it. Pressure is the worse of cpu stall percent / PSI and load per core / LoadPerCore, so
+	// 1.0 is the overload line. Hold is how long the primary must stay at or over it; a standby must be under
+	// Headroom and at most HeadroomRatio of the primary's pressure.
+	Overload OverloadConfig
+}
+
+// OverloadConfig tunes load-based promotion (see WatchdogConfig.Overload).
+type OverloadConfig struct {
+	PSI, LoadPerCore, Headroom, HeadroomRatio float64
+	Hold                                      time.Duration
+}
+
+func (o OverloadConfig) enabled() bool { return o.PSI > 0 || o.LoadPerCore > 0 }
+
+// hostPressure turns a probe's load report into one number where 1.0 is the overload line; ok is false when the
+// probe carried no load.
+func (o OverloadConfig) hostPressure(stats map[string]any) (float64, bool) {
+	load, _ := stats["load"].(map[string]any)
+	cores, _ := load["cores"].(float64)
+	if load == nil || cores <= 0 {
+		return 0, false
+	}
+	p := 0.0
+	if psi, ok := load["psi"].(float64); ok && o.PSI > 0 {
+		p = max(p, psi/o.PSI)
+	}
+	if l1, ok := load["load1"].(float64); ok && o.LoadPerCore > 0 {
+		p = max(p, l1/cores/o.LoadPerCore)
+	}
+	return p, true
+}
+
+// checkOverload runs while the primary is healthy. It returns "" when nothing needs saying.
+func (s *Server) checkOverload(cfg WatchdogConfig, primary string, primaryStats map[string]any, exits []Exit, lastPromotion *time.Time, now time.Time) string {
+	if !cfg.Overload.enabled() {
+		return ""
+	}
+	pressure, ok := cfg.Overload.hostPressure(primaryStats)
+	s.mu.Lock()
+	if !ok || pressure < 1 {
+		s.overSince = time.Time{}
+		s.mu.Unlock()
+		return ""
+	}
+	if s.overSince.IsZero() {
+		s.overSince = now
+	}
+	over := now.Sub(s.overSince)
+	paused := now.Before(s.pausedUntil)
+	s.mu.Unlock()
+	if over < cfg.Overload.Hold || paused || (!lastPromotion.IsZero() && now.Sub(*lastPromotion) < cfg.Cooldown) {
+		return ""
+	}
+	if cfg.Grace > 0 && now.Sub(s.started) < cfg.Grace {
+		return ""
+	}
+	best, bestPressure := "", 0.0
+	for _, exit := range exits {
+		if exit.ID == primary || (cfg.Self != "" && exit.ID != cfg.Self) {
+			continue
+		}
+		stats, err := s.applier.Health(exit.ID)
+		if !healthy(stats, err) {
+			continue
+		}
+		p, ok := cfg.Overload.hostPressure(stats)
+		if !ok || p > cfg.Overload.Headroom || p > pressure*cfg.Overload.HeadroomRatio {
+			continue
+		}
+		if best == "" || p < bestPressure {
+			best, bestPressure = exit.ID, p
+		}
+	}
+	if best == "" {
+		return "primary overloaded, no standby with headroom"
+	}
+	why := fmt.Sprintf("primary %s overloaded for %s (pressure %.2f); %s has headroom (%.2f)", primary, over.Round(time.Second), pressure, best, bestPressure)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.overSince = time.Time{}
+	*lastPromotion = now
+	if !cfg.Enforce {
+		s.history = append(s.history, Event{At: now.UTC(), Action: "watchdog-would-promote-overload", Primary: best, Revision: s.topology.Revision})
+		return "would promote " + best + ": " + why
+	}
+	if code, _ := s.promote(best, true, "watchdog-promote-overload", true); code != 200 {
+		return "overload promotion of " + best + " failed: " + why
+	}
+	return "promoted " + best + ": " + why
 }
 
 // healthy reports whether an exit's container is running and healthy.
@@ -47,6 +138,9 @@ func (s *Server) Check(cfg WatchdogConfig, fails *int, lastPromotion *time.Time,
 	stats, err := s.applier.Health(primary)
 	if healthy(stats, err) {
 		*fails = 0
+		if msg := s.checkOverload(cfg, primary, stats, exits, lastPromotion, now); msg != "" {
+			return msg
+		}
 		return "primary healthy"
 	}
 	if cfg.Grace > 0 && now.Sub(s.started) < cfg.Grace {

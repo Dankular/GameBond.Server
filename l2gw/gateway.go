@@ -10,12 +10,12 @@ package l2gw
 
 import (
 	"bytes"
-	"log"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/netip"
 	"sync"
@@ -139,34 +139,34 @@ type Gateway struct {
 	cancel context.CancelFunc
 	done   sync.WaitGroup
 
-	tcpFlows, udpFlows  atomic.Int64
-	tcpTotal, udpTotal  atomic.Uint64
-	blocked, dialFailed atomic.Uint64
-	framesIn, framesOut atomic.Uint64
-	udpFastUp, udpFastDown atomic.Uint64 // datagrams relayed without the userspace stack
-	rawRX      *rawRX // optional raw-frame downstream receiver, paired with rawTX
-	rawTX      *rawTX // optional raw-frame upstream transmit (GAMEBOND_RAW_TX)
-	fastShards []chan fastJob // upstream UDP writers, one per flow shard; nil relays inline
-	dhcpForwarded       atomic.Uint64
-	dhcp                dhcpServer
-	dhcpv6              *dhcpv6Server
-	dhcpv6Relay         *dhcpv6Relay
-	closed              atomic.Bool
-	raAdvertised        atomic.Bool
-	draining            atomic.Bool
-	policy              atomic.Pointer[compiledPolicy]
-	devs                devices
-	nbMu                sync.Mutex
-	raMu                sync.Mutex
-	raSendMu            sync.Mutex
-	raLast              map[[6]byte]time.Time
-	dnsClosers          []io.Closer
-	udpMu               sync.Mutex
-	udpMaps             map[netip.AddrPort]*udpMapping
-	neighbours          map[netip.Addr][6]byte
-	pdRouteMu           sync.Mutex
-	pdBaseRoutes        []tcpip.Route
-	pdRoutes            map[netip.Prefix]dhcpv6PDLease
+	tcpFlows, udpFlows     atomic.Int64
+	tcpTotal, udpTotal     atomic.Uint64
+	blocked, dialFailed    atomic.Uint64
+	framesIn, framesOut    atomic.Uint64
+	udpFastUp, udpFastDown atomic.Uint64  // datagrams relayed without the userspace stack
+	rawRX                  *rawRX         // optional raw-frame downstream receiver, paired with rawTX
+	rawTX                  *rawTX         // optional raw-frame upstream transmit (GAMEBOND_RAW_TX)
+	fastShards             []chan fastJob // upstream UDP writers, one per flow shard; nil relays inline
+	dhcpForwarded          atomic.Uint64
+	dhcp                   dhcpServer
+	dhcpv6                 *dhcpv6Server
+	dhcpv6Relay            *dhcpv6Relay
+	closed                 atomic.Bool
+	raAdvertised           atomic.Bool
+	draining               atomic.Bool
+	policy                 atomic.Pointer[compiledPolicy]
+	devs                   devices
+	nbMu                   sync.Mutex
+	raMu                   sync.Mutex
+	raSendMu               sync.Mutex
+	raLast                 map[[6]byte]time.Time
+	dnsClosers             []io.Closer
+	udpMu                  sync.Mutex
+	udpMaps                map[netip.AddrPort]*udpMapping
+	neighbours             map[netip.Addr][6]byte
+	pdRouteMu              sync.Mutex
+	pdBaseRoutes           []tcpip.Route
+	pdRoutes               map[netip.Prefix]dhcpv6PDLease
 }
 
 // DHCPBinding is a DHCP lease learned from a complete request whose BOOTP

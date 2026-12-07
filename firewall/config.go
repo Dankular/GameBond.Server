@@ -58,8 +58,8 @@ type Config struct {
 	// ReservedPorts are public ports the host process knows are in use (admin portal, bond transport); forwards
 	// cannot take them. Set by the host, never by the operator.
 	ReservedPorts []ReservedPort `json:"-"`
-	Countries    Countries    `json:"countries"`
-	InspectTLS   bool         `json:"-"`
+	Countries     Countries      `json:"countries"`
+	InspectTLS    bool           `json:"-"`
 }
 
 // Segmentation controls traffic between devices on the tunnel network.

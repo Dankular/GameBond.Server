@@ -73,7 +73,7 @@ func NewLinuxRunner() (Runner, error) {
 		"mstpd":          {"/usr/sbin/mstpd", "/sbin/mstpd", "/usr/bin/mstpd", "/bin/mstpd"},
 		"kea-dhcp4":      {"/usr/sbin/kea-dhcp4", "/usr/local/sbin/kea-dhcp4", "/usr/bin/kea-dhcp4"},
 		"systemctl":      {"/usr/bin/systemctl", "/bin/systemctl"},
-		"timedatectl":     {"/usr/bin/timedatectl", "/bin/timedatectl"},
+		"timedatectl":    {"/usr/bin/timedatectl", "/bin/timedatectl"},
 		"igmpproxy":      {"/usr/sbin/igmpproxy", "/sbin/igmpproxy", "/usr/bin/igmpproxy"},
 		"keepalived":     {"/usr/sbin/keepalived", "/sbin/keepalived", "/usr/bin/keepalived", "/bin/keepalived"},
 		"zebra":          {"/usr/lib/frr/zebra", "/usr/libexec/frr/zebra"},

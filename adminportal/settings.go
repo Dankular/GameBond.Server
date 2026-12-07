@@ -173,12 +173,22 @@ func ParseSettings(raw json.RawMessage) (*Settings, error) {
 				return nil, fmt.Errorf("admin.users[%d] has an invalid or duplicate username, team, role, or password_hash", i)
 			}
 			seen[key] = true
-			if user.Role == "system-admin" || user.Role == "team-admin" { admins[user.Team] = true }
-			if user.Role == "system-admin" { systemAdmin = true }
+			if user.Role == "system-admin" || user.Role == "team-admin" {
+				admins[user.Team] = true
+			}
+			if user.Role == "system-admin" {
+				systemAdmin = true
+			}
 			s.Users = append(s.Users, user)
 		}
-		for _, user := range s.Users { if !admins[user.Team] { return nil,fmt.Errorf("team %q must have a system-admin or team-admin account",user.Team) } }
-		if len(s.Users)>0 && !systemAdmin { return nil,errors.New("admin.users must include at least one system-admin") }
+		for _, user := range s.Users {
+			if !admins[user.Team] {
+				return nil, fmt.Errorf("team %q must have a system-admin or team-admin account", user.Team)
+			}
+		}
+		if len(s.Users) > 0 && !systemAdmin {
+			return nil, errors.New("admin.users must include at least one system-admin")
+		}
 	}
 	if s.LogLines < 10 || s.LogLines > 2000 {
 		return nil, errors.New("invalid admin settings")

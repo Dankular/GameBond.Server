@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -105,12 +106,16 @@ func (a *DockerApplier) Health(id string) (map[string]any, error) {
 	}
 	// One round trip: state, then the last stats line. Two ssh sessions per probe doubled the detection time.
 	c := quote(t.Container)
-	out, err := a.runWithin(probe, t, nil, "docker inspect -f '{{.State.Status}} {{.State.Health.Status}} {{.RestartCount}}' "+c+" && docker logs --tail 1 "+c+" 2>&1")
+	out, err := a.runWithin(probe, t, nil, "docker inspect -f '{{.State.Status}} {{.State.Health.Status}} {{.RestartCount}}' "+c+" && docker logs --tail 1 "+c+" 2>&1 && echo "+loadMarker+" && (cat /proc/pressure/cpu 2>/dev/null; cat /proc/loadavg; nproc)")
 	if err != nil {
 		return nil, err
 	}
+	out, loadText, _ := bytes.Cut(out, []byte(loadMarker))
 	state, logs, _ := bytes.Cut(out, []byte{'\n'})
 	result := map[string]any{"container": strings.TrimSpace(string(state))}
+	if load := parseHostLoad(string(loadText)); load != nil {
+		result["load"] = load
+	}
 	var stats map[string]any
 	if json.Unmarshal(bytes.TrimSpace(logs), &stats) == nil {
 		result["stats"] = stats
@@ -136,4 +141,44 @@ func (a *DockerApplier) PublishSegmentState(id string, data []byte) error {
 	}
 	_, err := a.runWithin(15*time.Second, t, data, "set -e; p="+quote(t.SegmentStatePath)+"; cat > \"$p.tmp\" && chmod 600 \"$p.tmp\" && mv \"$p.tmp\" \"$p\"")
 	return err
+}
+
+// loadMarker separates the container state and last stats line from the host load text in one probe.
+const loadMarker = "@@load"
+
+// parseHostLoad reads "/proc/pressure/cpu", "/proc/loadavg" and "nproc" output (in that order; the pressure file
+// is absent on old kernels) into psi (the "some" avg10, percent), load1 and cores. nil when it cannot tell.
+func parseHostLoad(text string) map[string]any {
+	load := map[string]any{}
+	var lines []string
+	for _, l := range strings.Split(text, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	for _, l := range lines {
+		if strings.HasPrefix(l, "some ") {
+			for _, f := range strings.Fields(l) {
+				if v, ok := strings.CutPrefix(f, "avg10="); ok {
+					if x, err := strconv.ParseFloat(v, 64); err == nil {
+						load["psi"] = x
+					}
+				}
+			}
+		}
+	}
+	if len(lines) >= 2 {
+		if cores, err := strconv.Atoi(lines[len(lines)-1]); err == nil && cores > 0 {
+			load["cores"] = float64(cores)
+		}
+		if f := strings.Fields(lines[len(lines)-2]); len(f) > 0 {
+			if x, err := strconv.ParseFloat(f[0], 64); err == nil {
+				load["load1"] = x
+			}
+		}
+	}
+	if _, ok := load["cores"]; !ok {
+		return nil
+	}
+	return load
 }

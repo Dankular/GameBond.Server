@@ -11,10 +11,10 @@ import (
 // ClockSnapshot reports host clock synchronization without changing the host's
 // time-service configuration. The OS remains the single clock owner.
 type ClockSnapshot struct {
-	NTPEnabled       *bool  `json:"ntp_enabled,omitempty"`
-	Synchronized     *bool  `json:"synchronized,omitempty"`
-	Timezone         string `json:"timezone,omitempty"`
-	Error            string `json:"error,omitempty"`
+	NTPEnabled   *bool  `json:"ntp_enabled,omitempty"`
+	Synchronized *bool  `json:"synchronized,omitempty"`
+	Timezone     string `json:"timezone,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
 func snapshotClock(ctx context.Context, runner Runner) ClockSnapshot {

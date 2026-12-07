@@ -27,15 +27,15 @@ type udpMapping struct {
 	src netip.AddrPort
 	pc  net.PacketConn
 
-	mu     sync.Mutex
-	eps    map[netip.AddrPort]*gonet.UDPConn // remote address -> device-facing endpoint
-	pubPort uint16 // the public socket's local port, for raw transmit
-	rawRx   atomic.Bool // the raw receiver delivers this mapping's replies
-	fastTo map[netip.AddrPort]*net.UDPAddr   // remote address -> its socket address, for the fast path
-	devMAC [6]byte                           // the device's MAC, learned from its frames
-	macSet bool
-	last   time.Time
-	closed bool
+	mu      sync.Mutex
+	eps     map[netip.AddrPort]*gonet.UDPConn // remote address -> device-facing endpoint
+	pubPort uint16                            // the public socket's local port, for raw transmit
+	rawRx   atomic.Bool                       // the raw receiver delivers this mapping's replies
+	fastTo  map[netip.AddrPort]*net.UDPAddr   // remote address -> its socket address, for the fast path
+	devMAC  [6]byte                           // the device's MAC, learned from its frames
+	macSet  bool
+	last    time.Time
+	closed  bool
 }
 
 func (g *Gateway) listenUDP(src netip.AddrPort) (net.PacketConn, error) {

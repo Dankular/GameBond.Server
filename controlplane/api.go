@@ -42,6 +42,8 @@ type Server struct {
 	started   time.Time
 	loadedMod time.Time
 	healers   []Healer
+	// overSince is when the primary first stayed over the overload line (zero while it is under it).
+	overSince time.Time
 }
 
 // Event records one plan or apply for the audit trail.
@@ -136,6 +138,10 @@ func (s *Server) getPlan(w http.ResponseWriter, r *http.Request) {
 type primaryRequest struct {
 	Primary string `json:"primary"`
 	Apply   bool   `json:"apply"`
+	// PrimaryFirst brings the new primary (and its broker) up before the others are switched to attach to it. Use it
+	// when the new primary is not the current one's broker host: passthroughs that attach to a broker that is not up
+	// yet exit instead of waiting.
+	PrimaryFirst bool `json:"primary_first,omitempty"`
 }
 
 func (s *Server) setPrimary(w http.ResponseWriter, r *http.Request) {
@@ -146,7 +152,7 @@ func (s *Server) setPrimary(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	code, body := s.promote(req.Primary, req.Apply, "set-primary", false)
+	code, body := s.promote(req.Primary, req.Apply, "set-primary", req.PrimaryFirst)
 	reply(w, code, body)
 }
 

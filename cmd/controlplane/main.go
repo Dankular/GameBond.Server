@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Dankular/GameBond.Server/controlplane"
 	"github.com/Dankular/GameBond.Core/hostforward"
+	"github.com/Dankular/GameBond.Server/controlplane"
 )
 
 // ports parses "4433,8443" into port numbers; bad entries are fatal so a typo cannot silently forward a port.
@@ -48,6 +48,14 @@ func main() {
 	hostForwardTCP := flag.String("host-forward-keep-tcp", "", "extra TCP ports the host keeps (comma-separated), besides the ones it listens on")
 	hostForwardUDP := flag.String("host-forward-keep-udp", "", "extra UDP ports the host keeps (comma-separated)")
 	hostForwardDry := flag.Bool("host-forward-dry-run", false, "only log what host-forward would repair")
+	// Off by default: promotion moves the gateway role (L2 bridge, DHCP authority, reservations), which is not a
+	// load decision. Which exit carries traffic under load is the client's job (client/overload.go). Opt in only
+	// if you really want the gateway role to follow load.
+	overPSI := flag.Float64("overload-psi", 0, "primary CPU stall percent (PSI avg10) that counts as overloaded; 0 with -overload-load-per-core 0 disables load-based promotion")
+	overLoad := flag.Float64("overload-load-per-core", 0, "primary load1 per core that counts as overloaded")
+	overHold := flag.Duration("overload-hold", 90*time.Second, "how long the primary must stay overloaded before a quieter exit is promoted")
+	overHeadroom := flag.Float64("overload-headroom", 0.6, "a standby must be below this pressure (1.0 = the overload line) to take over")
+	overRatio := flag.Float64("overload-ratio", 0.7, "a standby must also be at most this fraction of the primary's pressure")
 	healInterval := flag.Duration("heal-interval", 5*time.Second, "how often the self-repair steps run")
 	flag.Parse()
 	token, err := os.ReadFile(*tokenFile)
@@ -71,7 +79,7 @@ func main() {
 		log.Fatalf("control plane: %v", err)
 	}
 	if *watch && applier != nil {
-		go server.Run(controlplane.WatchdogConfig{Interval: *watchInterval, Failures: *watchFailures, Cooldown: *watchCooldown, Enforce: *enforce, Self: *self, Grace: *grace}, make(chan struct{}), log.Printf)
+		go server.Run(controlplane.WatchdogConfig{Interval: *watchInterval, Failures: *watchFailures, Cooldown: *watchCooldown, Enforce: *enforce, Self: *self, Grace: *grace, Overload: controlplane.OverloadConfig{PSI: *overPSI, LoadPerCore: *overLoad, Hold: *overHold, Headroom: *overHeadroom, HeadroomRatio: *overRatio}}, make(chan struct{}), log.Printf)
 		log.Printf("watchdog on (enforce=%t, %s x%d, cooldown %s)", *enforce, *watchInterval, *watchFailures, *watchCooldown)
 	}
 	if *hostForward != "" {
