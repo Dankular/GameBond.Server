@@ -31,6 +31,10 @@ type Exit struct {
 type Topology struct {
 	TopologyID string `json:"topology_id"`
 	SegmentID  string `json:"segment_id"`
+	// Mode is ModeSharedPrimary (default) or ModeIndependent. In independent mode there is no segment fabric: every
+	// exit is its own primary gateway (same gateway address and MAC, own NAT), the client owns the LAN, and any exit
+	// can carry traffic without another one in the path. Primary then only names the preferred exit for display.
+	Mode string `json:"mode,omitempty"`
 	// Primary is the exit that owns the L2 bridge, DHCP authority, segment broker and NAT.
 	Primary string `json:"primary"`
 	// Bridge is the l2.bridge block served by the primary (address, DHCP range, reservations, DNS).
@@ -48,6 +52,13 @@ type Topology struct {
 	Revision int64  `json:"revision"`
 	Exits    []Exit `json:"exits"`
 }
+
+const (
+	ModeSharedPrimary = "shared-primary"
+	ModeIndependent   = "independent"
+)
+
+func (t Topology) independent() bool { return t.Mode == ModeIndependent }
 
 // Plan is the rendered result: one config per exit.
 type Plan struct {
@@ -103,11 +114,16 @@ func (t Topology) check() error {
 	if len(t.Exits) < 1 {
 		return errors.New("at least one exit is required")
 	}
-	if t.SegmentPort < 1 || t.SegmentPort > 65535 {
-		return errors.New("segment_port must be a TCP port")
+	if t.Mode != "" && t.Mode != ModeSharedPrimary && t.Mode != ModeIndependent {
+		return fmt.Errorf("mode %q is not %s or %s", t.Mode, ModeSharedPrimary, ModeIndependent)
 	}
-	if t.MembersFile == "" || t.TokenFile == "" {
-		return errors.New("members_file and token_file are required")
+	if !t.independent() {
+		if t.SegmentPort < 1 || t.SegmentPort > 65535 {
+			return errors.New("segment_port must be a TCP port")
+		}
+		if t.MembersFile == "" || t.TokenFile == "" {
+			return errors.New("members_file and token_file are required")
+		}
 	}
 	if len(t.Bridge) == 0 || !json.Valid(t.Bridge) {
 		return errors.New("bridge must be the l2.bridge JSON object")
@@ -118,7 +134,7 @@ func (t Topology) check() error {
 			return fmt.Errorf("exit IDs must be unique and non-empty (%q)", exit.ID)
 		}
 		seen[exit.ID] = true
-		if _, err := netip.ParseAddr(exit.BackboneAddress); err != nil {
+		if _, err := netip.ParseAddr(exit.BackboneAddress); err != nil && !t.independent() {
 			return fmt.Errorf("exit %s: backbone_address: %w", exit.ID, err)
 		}
 	}
@@ -163,7 +179,16 @@ func (t Topology) apply(config map[string]any, exit Exit, primary *Exit) []strin
 		provisioning = map[string]any{}
 		config["provisioning"] = provisioning
 	}
-	if exit.ID == primary.ID {
+	if t.independent() {
+		var bridge any
+		_ = json.Unmarshal(t.Bridge, &bridge)
+		set(l2, "bridge", bridge)
+		for _, key := range []string{"segment_listen_address", "segment_members_file", "segment_remote_address", "segment_token_file", "segment_socket_path"} {
+			drop(l2, key)
+		}
+		set(provisioning, "mode", "primary")
+		set(provisioning, "dhcp_authority_id", exit.ID)
+	} else if exit.ID == primary.ID {
 		var bridge any
 		_ = json.Unmarshal(t.Bridge, &bridge)
 		set(l2, "bridge", bridge)
@@ -185,7 +210,9 @@ func (t Topology) apply(config map[string]any, exit Exit, primary *Exit) []strin
 	set(provisioning, "topology_id", t.TopologyID)
 	set(provisioning, "segment_id", t.SegmentID)
 	set(provisioning, "exit_id", exit.ID)
-	set(provisioning, "dhcp_authority_id", primary.ID)
+	if !t.independent() {
+		set(provisioning, "dhcp_authority_id", primary.ID)
+	}
 	set(provisioning, "revision", t.Revision)
 	sort.Strings(changes)
 	return changes
@@ -200,7 +227,7 @@ func sameJSON(a, b any) bool {
 // SegmentEndpoint returns the address a passthrough exit attaches to, for display.
 func (t Topology) SegmentEndpoint() string {
 	p := t.exit(t.Primary)
-	if p == nil {
+	if p == nil || t.independent() {
 		return ""
 	}
 	return net_join(p.BackboneAddress, t.SegmentPort)

@@ -109,3 +109,36 @@ func TestSharedSettingsAreEnforcedOnEveryExit(t *testing.T) {
 		}
 	}
 }
+
+func TestIndependentModeMakesEveryExitItsOwnPrimary(t *testing.T) {
+	topo := fixture(t, "apps-exit")
+	topo.Mode = ModeIndependent
+	topo.SegmentPort, topo.MembersFile, topo.TokenFile = 0, "", ""
+	plan, err := Render(topo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, data := range plan.Configs {
+		cfg := decode(t, data)
+		l2 := cfg["l2"].(map[string]any)
+		prov := cfg["provisioning"].(map[string]any)
+		if l2["bridge"] == nil {
+			t.Fatalf("%s lost its gateway bridge", id)
+		}
+		for _, k := range []string{"segment_listen_address", "segment_members_file", "segment_remote_address", "segment_token_file", "segment_socket_path"} {
+			if l2[k] != nil {
+				t.Fatalf("%s still has fabric key %s", id, k)
+			}
+		}
+		if prov["mode"] != "primary" || prov["dhcp_authority_id"] != id {
+			t.Fatalf("%s must be its own primary and DHCP authority: %v", id, prov)
+		}
+	}
+	if topo.SegmentEndpoint() != "" {
+		t.Fatal("independent mode has no segment endpoint")
+	}
+	topo.Mode = "bogus"
+	if _, err := Render(topo); err == nil {
+		t.Fatal("unknown mode must be rejected")
+	}
+}
