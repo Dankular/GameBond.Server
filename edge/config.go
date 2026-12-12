@@ -1276,8 +1276,8 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 	options.InitialRate = c.InitialRate
 	options.MaximumRate = c.MaximumRate
 	options.Redundant = c.Redundant
-	if c.ReplicateAllMbps < 0 || c.ReplicateAllMbps > 1000 {
-		return fail(fmt.Errorf("replicate_all_mbps must be 0..1000"))
+	if c.ReplicateAllMbps != -1 && (c.ReplicateAllMbps < 0 || c.ReplicateAllMbps > 1000) {
+		return fail(fmt.Errorf("replicate_all_mbps must be 0..1000, or -1 for no budget"))
 	}
 	options.ReplicateAllMbps = c.ReplicateAllMbps
 	options.GamePorts = c.GamePorts
