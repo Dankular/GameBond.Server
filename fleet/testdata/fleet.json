@@ -1,0 +1,151 @@
+{
+  "version": 1,
+  "revision": 1796577286376,
+  "topology": {
+    "id": "home",
+    "segment_id": "home-lan",
+    "gateway_address": "10.78.0.1/24",
+    "client_address": "10.78.0.2/24",
+    "mtu": 1400,
+    "dhcp_start": "10.78.0.100",
+    "dhcp_end": "10.78.0.249",
+    "hosts": [
+      {
+        "name": "PS5",
+        "mac": "c0:15:1b:b2:80:ac",
+        "ip": "10.78.0.10",
+        "client_dhcp": true
+      },
+      {
+        "name": "Archer",
+        "mac": "1c:61:b4:39:88:e8",
+        "ip": "10.78.0.11",
+        "client_dhcp": true
+      },
+      {
+        "name": "Laptop",
+        "mac": "9e:b8:14:e2:7d:98",
+        "ip": "10.78.0.12"
+      }
+    ]
+  },
+  "exit": {
+    "bonding_initial_rate_mbps": 100,
+    "bonding_max_rate_mbps": 300,
+    "bonding_mode": true,
+    "bulk_rate_mbps": 0,
+    "client_tunnel_ip": "10.77.0.2",
+    "codel": true,
+    "delay_assertive": true,
+    "delay_control": true,
+    "direct_priority": true,
+    "failover_replay": true,
+    "flow_pinning": true,
+    "game_udp_ports": [
+      3074,
+      3075
+    ],
+    "lan_tunnel_ips": [
+      "10.77.0.3",
+      "10.77.0.4",
+      "10.77.0.5",
+      "10.77.0.6"
+    ],
+    "loss_tracking": true,
+    "mtu": 1280,
+    "protection": "auto",
+    "queues": {
+      "0": {
+        "capacity": 1024,
+        "max_age_ms": 1000,
+        "priority": false,
+        "replicate": false,
+        "retransmissions": 0
+      },
+      "46": {
+        "capacity": 128,
+        "max_age_ms": 20,
+        "priority": true,
+        "replicate": true,
+        "retransmissions": 0
+      }
+    },
+    "redundant_mode": false,
+    "reorder_timeout_ms": 15,
+    "role": "server",
+    "stripe_above_mbps": 0,
+    "tun_name": "gamebond0"
+  },
+  "client": {},
+  "nodes": [
+    {
+      "name": "ionos",
+      "exit_id": "ionos-exit",
+      "public_ip": "194.164.124.139",
+      "role": "gateway",
+      "index": 1,
+      "as": 4200019401,
+      "wg_public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+      "preference": 3,
+      "capacity_mbps": 1000,
+      "hop_count": 13,
+      "deploy": {
+        "host": "root@194.164.124.139",
+        "host_key": "ssh-ed25519 255 SHA256:TEST",
+        "project": "gamebond-exit",
+        "workdir": "/opt/gamebond/releases/exit-64b7d7a",
+        "service": "server",
+        "container": "gamebond-exit-server-1",
+        "config": "/opt/gamebond/releases/exit-64b7d7a/configs/server.json"
+      },
+      "last_resort": true
+    },
+    {
+      "name": "apps",
+      "exit_id": "apps-exit",
+      "public_ip": "138.199.201.16",
+      "role": "passthrough",
+      "index": 2,
+      "as": 4200013801,
+      "wg_public_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+      "preference": 2,
+      "capacity_mbps": 1000,
+      "hop_count": 11,
+      "deploy": {
+        "host": "root@138.199.201.16",
+        "host_key": "ssh-ed25519 255 SHA256:TEST",
+        "project": "gamebond-native",
+        "workdir": "/opt/gamebond/releases/native-live",
+        "service": "server",
+        "container": "gamebond-native-server-1",
+        "config": "/opt/gamebond/releases/native-live/configs/local-server.json"
+      }
+    },
+    {
+      "name": "netcup",
+      "exit_id": "netcup-exit",
+      "public_ip": "62.83.174.146",
+      "role": "passthrough",
+      "index": 3,
+      "as": 4200019601,
+      "wg_public_key": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=",
+      "preference": 1,
+      "capacity_mbps": 1000,
+      "hop_count": 12,
+      "deploy": {
+        "host": "root@62.83.174.146",
+        "host_key": "ssh-ed25519 255 SHA256:TEST",
+        "project": "gamebond-native",
+        "workdir": "/opt/gamebond/releases/native-live",
+        "service": "server",
+        "container": "gamebond-native-server-1",
+        "config": "/opt/gamebond/releases/native-live/configs/local-server.json"
+      }
+    }
+  ],
+  "control_plane": {
+    "name": "sw01",
+    "host": "195.154.119.136",
+    "host_key": "ssh-ed25519 255 SHA256:XCISmhReqHz3imFknVlKQMFW1trp8sfES9c4PhSNlAg"
+  }
+}

@@ -4,8 +4,6 @@ param(
     [switch]$EnableBackbone,
     [switch]$ConfigureGateway,
     [string[]]$GatewayRoutes = @(),
-    [ValidateSet('IONOS', 'Apps', 'sw01')]
-    [string]$PrimaryExit = 'sw01',
     # Print what would change (compose files, image, guarded config) and touch nothing on the exit.
     [switch]$DryRun,
     # Deploy only these exits (Name from the node table), in the order of the node table.
@@ -21,7 +19,6 @@ $PSNativeCommandUseErrorActionPreference = $false
 
 $PlinkPath = 'C:\Program Files (x86)\PuTTY\plink.exe'
 $PscpPath = 'C:\Program Files (x86)\PuTTY\pscp.exe'
-$AppsHostKey = 'ssh-ed25519 255 SHA256:aEUdaCw8C09l+TUWYKqOgf05ty6ojqKueAZ65lK3UwI'
 $RegistryConfigOnApps = '/root/.docker/config.json'
 $ImageName = 'gitea.app.khosa.co/dan/gamebond-server'
 $GatewayTopologyID = 'home'
@@ -47,53 +44,30 @@ $GatewayBridge = [ordered]@{
 }
 # Resolvers the client hands to its delegated hosts (at most 3 IPv4). Also used as the bridge DNS.
 $GatewayDNS = @()
-$Nodes = @(
+# The node table is the fleet definition (fleet/fleet.json): hosts, host keys, paths and mesh membership come from
+# there and nowhere else. Edit the fleet file, never this script.
+$FleetFile = Join-Path (Split-Path -Parent $PSScriptRoot) 'fleet/fleet.json'
+if (-not (Test-Path -LiteralPath $FleetFile)) { throw "Fleet definition not found: $FleetFile" }
+$Fleet = Get-Content -LiteralPath $FleetFile -Raw | ConvertFrom-Json
+$Nodes = @($Fleet.nodes | Sort-Object { [int]$_.preference } | ForEach-Object {
     [pscustomobject]@{
-        Name = 'IONOS'
-        ExitID = 'ionos-exit'
-        GatewayPriority = 1
-        BackboneAddress = '10.79.0.1'
-        Host = '194.164.124.139'
-        Project = 'gamebond-exit'
-        WorkDir = '/opt/gamebond/releases/exit-64b7d7a'
-        Service = 'server'
-        Container = 'gamebond-exit-server-1'
-        ConfigPath = '/opt/gamebond/releases/exit-64b7d7a/configs/server.json'
-        BackboneConfig = 'backbone/ionos.json'
-        BackbonePeerIPs = @('138.199.201.16', '195.154.119.136')
-        HostKey = 'ssh-ed25519 255 SHA256:GHgyVmHR0Z2nG2SOW9gdB5VFG5q/c+GvKAseDnEqAR4'
-    },
-    [pscustomobject]@{
-        Name = 'Apps'
-        ExitID = 'apps-exit'
-        GatewayPriority = 2
-        BackboneAddress = '10.79.0.2'
-        Host = '138.199.201.16'
-        Project = 'gamebond-native'
-        WorkDir = '/opt/gamebond/releases/native-live'
-        Service = 'server'
-        Container = 'gamebond-native-server-1'
-        ConfigPath = '/opt/gamebond/releases/native-live/configs/local-server.json'
-        BackboneConfig = 'backbone/apps.json'
-        BackbonePeerIPs = @('194.164.124.139', '195.154.119.136')
-        HostKey = $AppsHostKey
-    },
-    [pscustomobject]@{
-        Name = 'sw01'
-        ExitID = 'sw01-exit'
-        GatewayPriority = 3
-        BackboneAddress = '10.79.0.6'
-        Host = '195.154.119.136'
-        Project = 'gamebond-native'
-        WorkDir = '/opt/gamebond/releases/native-live'
-        Service = 'server'
-        Container = 'gamebond-native-server-1'
-        ConfigPath = '/opt/gamebond/releases/native-live/configs/local-server.json'
-        BackboneConfig = 'backbone/sw01.json'
-        BackbonePeerIPs = @('194.164.124.139', '138.199.201.16')
-        HostKey = 'ssh-ed25519 255 SHA256:XCISmhReqHz3imFknVlKQMFW1trp8sfES9c4PhSNlAg'
+        Name = $_.name
+        ExitID = $_.exit_id
+        GatewayPriority = if ($_.role -eq 'gateway') { 1 } else { 1 + [int]$_.index }
+        Host = $_.public_ip
+        Project = $_.deploy.project
+        WorkDir = $_.deploy.workdir
+        Service = $_.deploy.service
+        Container = $_.deploy.container
+        ConfigPath = $_.deploy.config
+        HostKey = $_.deploy.host_key
     }
-)
+})
+# The nodes that take part in the backbone mesh and the shared gateway plan.
+if ($EnableBackbone -or $ConfigureGateway) {
+    throw 'Mesh and gateway configuration is generated from fleet/fleet.json (gbctl fleet render); the per-node backbone files are gone. Not wired into this script yet: deploy the generated config with gbctl, not -EnableBackbone/-ConfigureGateway.'
+}
+$MeshNodes = @($Nodes | Where-Object { $_.Mesh -ne $false })
 
 if ($ConfigureGateway) {
     # Cross-exit L2 attachment uses the private WireGuard/BGP mesh.
@@ -132,7 +106,7 @@ if ($EnableBackbone) {
     if (-not (Test-Path -LiteralPath $localOverlay) -or -not (Test-Path -LiteralPath $localFirewallTemplate) -or -not (Test-Path -LiteralPath $localFirewallUnit)) {
         throw 'Backbone overlay or firewall files are missing.'
     }
-    foreach ($node in $Nodes) {
+    foreach ($node in $MeshNodes) {
         $localConfig = Join-Path $PSScriptRoot $node.BackboneConfig
         if (-not (Test-Path -LiteralPath $localConfig)) {
             throw "Backbone configuration file is missing for $($node.Name): $localConfig"
@@ -614,7 +588,7 @@ finally:
 # The recovery watchdog on sw01 (tools/exit-recovery) restores unhealthy exits to their known-good state. A deploy
 # takes its lock so the two do not fight; the lock expires on its own if this script dies, and the watchdog then
 # recovers every exit.
-$RecoveryNode = @($Nodes | Where-Object Name -eq 'sw01')[0]
+$RecoveryNode = [pscustomobject]@{ Name = $Fleet.control_plane.name; Host = $Fleet.control_plane.host; HostKey = $Fleet.control_plane.host_key }
 $RecoveryLockTaken = $false
 if (-not $DryRun -and -not $NoRecoveryLock) {
     try {
@@ -627,7 +601,7 @@ if (-not $DryRun -and -not $NoRecoveryLock) {
 
 try {
     $GatewayPlanFiles = @{}
-    $DeployNodes = @($Nodes)
+    $DeployNodes = if ($EnableBackbone -or $ConfigureGateway) { @($MeshNodes) } else { @($Nodes) }
     if ($ConfigureGateway) {
         $primaryNode = @($Nodes | Where-Object Name -eq $PrimaryExit)
         if ($primaryNode.Count -ne 1) { throw "Unknown primary gateway exit: $PrimaryExit" }
@@ -636,7 +610,7 @@ try {
         # The segment broker authorizes each passthrough exit by the stable
         # identity derived from that exit's configured GameBond session.
         $sessionIDs = @{}
-        foreach ($node in $Nodes) {
+        foreach ($node in $MeshNodes) {
             $localServerConfig = Join-Path $TempRoot "$($node.Name)-server.json"
             Copy-FromNode $node $node.ConfigPath $localServerConfig
             $serverConfig = Get-Content -Raw -LiteralPath $localServerConfig | ConvertFrom-Json
@@ -648,7 +622,7 @@ try {
         }
 
         $memberTokens = @{}
-        foreach ($node in $Nodes) {
+        foreach ($node in $MeshNodes) {
             $token = [byte[]]::new(32)
             [Security.Cryptography.RandomNumberGenerator]::Fill($token)
             $memberTokens[$node.Name] = [Convert]::ToHexString($token).ToLowerInvariant()
@@ -656,7 +630,7 @@ try {
         }
 
         $members = [System.Collections.Generic.List[object]]::new()
-        foreach ($node in $Nodes) {
+        foreach ($node in $MeshNodes) {
             $null = $members.Add([ordered]@{
                 identity = "exit-$($node.ExitID)-session-$($sessionIDs[$node.Name])"
                 token_hex = $memberTokens[$node.Name]
@@ -667,7 +641,7 @@ try {
 
         $revision = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         $listenAddress = "$($primaryNode.BackboneAddress):$SegmentTCPPort"
-        foreach ($node in $Nodes) {
+        foreach ($node in $MeshNodes) {
             $isPrimary = $node.Name -eq $PrimaryExit
             $mode = if ($isPrimary) { 'primary' } else { 'passthrough' }
             $provisioning = [ordered]@{
@@ -708,7 +682,7 @@ try {
         }
 
         # Bring the shared Layer 2 authority up before exits begin attaching to it.
-        $DeployNodes = @($primaryNode) + @($Nodes | Where-Object Name -ne $PrimaryExit)
+        $DeployNodes = @($primaryNode) + @($MeshNodes | Where-Object Name -ne $PrimaryExit)
     }
     if ($OnlyNodes.Count -gt 0) {
         $DeployNodes = @($DeployNodes | Where-Object { $OnlyNodes -contains $_.Name })
@@ -732,7 +706,7 @@ try {
         $remoteFirewall = ''
         $remoteFirewallUnit = ''
         $remoteGateway = ''
-        if ($EnableBackbone) {
+        if ($EnableBackbone -and $node.Mesh -ne $false) {
             $localConfig = Join-Path $PSScriptRoot $node.BackboneConfig
             $remoteConfig = "/tmp/gb-backbone-$nonce.json"
             $remoteOverlay = "/tmp/gb-backbone-overlay-$nonce.yaml"
@@ -750,7 +724,7 @@ try {
             Copy-ToNode $node $localFirewall $remoteFirewall
             Copy-ToNode $node $localFirewallUnitPrepared $remoteFirewallUnit
         }
-        if ($ConfigureGateway) {
+        if ($ConfigureGateway -and $node.Mesh -ne $false) {
             $remoteGateway = "/tmp/gb-gateway-$nonce.json"
             Copy-ToNode $node $GatewayPlanFiles[$node.Name] $remoteGateway
         }

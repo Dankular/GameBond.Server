@@ -47,6 +47,8 @@ func main() {
 		err = nodeApply(args)
 	case "node-join":
 		err = nodeJoin(args)
+	case "fleet":
+		err = fleetCmd(args)
 	case "deploy":
 		err = deploy(args)
 	case "role":
@@ -67,7 +69,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: gbctl node join|node apply|deploy|role|cleanup|recover|host-forward [flags]")
+	fmt.Fprintln(os.Stderr, "usage: gbctl node join|node apply|fleet|deploy|role|cleanup|recover|host-forward [flags]")
 	os.Exit(2)
 }
 

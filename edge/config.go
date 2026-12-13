@@ -33,8 +33,6 @@ type Config struct {
 	MTU          int                 `json:"mtu"`
 	Bonding      bool                `json:"bonding_mode"`
 	Redundant    bool                `json:"redundant_mode"`
-	// ReplicateAllMbps duplicates every downstream packet within this many Mbit/s of copies (allowed with bonding_mode).
-	ReplicateAllMbps float64                     `json:"replicate_all_mbps"`
 	DirectPriority   bool                        `json:"direct_priority"`
 	BulkRate         float64                     `json:"bulk_rate_mbps"`
 	InitialRate      float64                     `json:"bonding_initial_rate_mbps"`
@@ -1276,10 +1274,6 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 	options.InitialRate = c.InitialRate
 	options.MaximumRate = c.MaximumRate
 	options.Redundant = c.Redundant
-	if c.ReplicateAllMbps != -1 && (c.ReplicateAllMbps < 0 || c.ReplicateAllMbps > 1000) {
-		return fail(fmt.Errorf("replicate_all_mbps must be 0..1000, or -1 for no budget"))
-	}
-	options.ReplicateAllMbps = c.ReplicateAllMbps
 	options.GamePorts = c.GamePorts
 	options.QoS = c.QoS
 	options.LossTracking, options.PathMTUDiscovery, options.FailoverReplay = c.LossTracking, c.PathMTU, c.Failover
