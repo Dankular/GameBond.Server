@@ -179,3 +179,6 @@ func covered(prefixes []string, addr netip.Addr) bool {
 	}
 	return false
 }
+
+// Backbone is the exit_backbone block the fleet generates for a node.
+func (f *Fleet) Backbone(n *Node) (*backbone.Config, error) { return f.backbone(n) }

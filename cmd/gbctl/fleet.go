@@ -21,6 +21,9 @@ func fleetCmd(args []string) error {
 		return fmt.Errorf("usage: gbctl fleet validate|render|check -f fleet.json [flags]")
 	}
 	sub := args[0]
+	if sub == "apply" {
+		return fleetApply(args[1:])
+	}
 	fs := flag.NewFlagSet("fleet "+sub, flag.ContinueOnError)
 	file := fs.String("f", "fleet.json", "fleet definition")
 	out := fs.String("out", "", "render: directory for generated <node>.json files")

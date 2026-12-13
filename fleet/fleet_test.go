@@ -246,3 +246,29 @@ func TestValidatorRejectsEveryDriftRoute(t *testing.T) {
 		t.Fatalf("the unmodified fleet must validate: %v", err)
 	}
 }
+
+func TestFirewallAndMembersAreGeneratedFromTheFleet(t *testing.T) {
+	f := load(t)
+	n, _ := f.Node("apps")
+	fw := string(f.FirewallScript(n))
+	if strings.Contains(fw, "__") || !strings.Contains(fw, "for peer in 194.164.124.139 62.83.174.146; do") || !strings.Contains(fw, "'138.199.201.16'") {
+		t.Fatalf("firewall not rendered from the fleet:\n%s", fw[:400])
+	}
+	tokens := map[string]string{}
+	for _, node := range f.Nodes {
+		tokens[node.Name] = strings.Repeat("ab", 32)
+	}
+	raw, err := f.Members(testSession, tokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []map[string]any
+	_ = json.Unmarshal(raw, &got)
+	if len(got) != 3 || got[0]["identity"] != "exit-ionos-exit-session-"+testSession {
+		t.Fatalf("members: %s", raw)
+	}
+	delete(tokens, "netcup")
+	if _, err := f.Members(testSession, tokens); err == nil {
+		t.Fatal("a member without a token must be refused")
+	}
+}
