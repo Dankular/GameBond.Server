@@ -48,6 +48,7 @@ type Config struct {
 	DelayControl     bool                        `json:"delay_control"`
 	DelayAssertive   bool                        `json:"delay_assertive"`
 	LabMode          bool                        `json:"lab_mode"`
+	CompactFrames    bool                        `json:"compact_frames"`
 	PriorityHostMax  int                         `json:"priority_host_max_packet"`
 	PathMTU          bool                        `json:"path_mtu_discovery"`
 	Failover         bool                        `json:"failover_replay"`
@@ -1289,6 +1290,7 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 	options.DelayControl = c.DelayControl
 	options.DelayAssertive = c.DelayAssertive
 	options.LabMode = c.LabMode
+	options.CompactFrames = c.CompactFrames
 	if c.PriorityHostMax < 0 || c.PriorityHostMax > 1280 {
 		return fail(fmt.Errorf("priority_host_max_packet must be 0 to 1280"))
 	}
