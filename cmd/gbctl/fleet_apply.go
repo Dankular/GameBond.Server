@@ -131,7 +131,11 @@ func fleetApply(args []string) error {
 	}
 	var release func()
 	if !*dry {
-		lock := exitops.RecoveryLock{Host: exitops.SSHHost{Dest: f.ControlPlane.Host, Args: strings.Fields(*sshArgs)}}
+		cpDest := f.ControlPlane.Host
+		if !strings.Contains(cpDest, "@") {
+			cpDest = "root@" + cpDest
+		}
+		lock := exitops.RecoveryLock{Host: exitops.SSHHost{Dest: cpDest, Args: strings.Fields(*sshArgs)}}
 		if r, lerr := lock.Take(ctx); lerr != nil {
 			fmt.Fprintf(os.Stderr, "recovery watchdog lock not taken: %v\n", lerr)
 		} else if r != nil {
