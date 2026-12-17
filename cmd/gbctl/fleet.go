@@ -33,6 +33,7 @@ func fleetCmd(args []string) error {
 	session := fs.String("session", "", "render: node session (32 hex); required for render")
 	base := fs.String("base", "", "client: machine-local client config to overlay the fleet-owned keys on")
 	drop := fs.String("drop", "", "client: comma-separated legacy keys to remove")
+	uplinks := fs.String("uplinks", "", "client: comma-separated adapter names (uplink order) to detect bind, gateways and interface ids from")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -98,6 +99,19 @@ func fleetCmd(args []string) error {
 		}
 		for k, v := range owned {
 			cfg[k] = v
+		}
+		if *uplinks != "" {
+			var names []string
+			for _, n := range strings.Split(*uplinks, ",") {
+				names = append(names, strings.TrimSpace(n))
+			}
+			local, err := detectUplinks(names)
+			if err != nil {
+				return err
+			}
+			for k, v := range local {
+				cfg[k] = v
+			}
 		}
 		merged, err := json.MarshalIndent(cfg, "", "  ")
 		if err != nil {
