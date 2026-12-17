@@ -11,6 +11,7 @@
     "delay_control": true,
     "direct_priority": true,
     "failover_replay": true,
+    "fast_lane_above_mbps": 8,
     "flow_pinning": true,
     "game_udp_ports": [
       3074,

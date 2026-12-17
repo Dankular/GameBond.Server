@@ -54,6 +54,7 @@ type Config struct {
 	Failover         bool                        `json:"failover_replay"`
 	FlowPinning      bool                        `json:"flow_pinning"`
 	StripeAbove      float64                     `json:"stripe_above_mbps"`
+	FastLaneAbove    float64                     `json:"fast_lane_above_mbps"`
 	CoDel            bool                        `json:"codel"`
 	Protection       string                      `json:"protection"` // ignored: every packet is always duplicated
 	ParityRowsMin    int                         `json:"parity_rows_min"`
@@ -1283,6 +1284,10 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 		return fail(fmt.Errorf("stripe_above_mbps must be 0..1000"))
 	}
 	options.StripeAbove = c.StripeAbove
+	if c.FastLaneAbove < 0 || c.FastLaneAbove > 1000 {
+		return fail(fmt.Errorf("fast_lane_above_mbps must be 0..1000"))
+	}
+	options.FastLaneAbove = c.FastLaneAbove
 	if c.ParityRowsMin < 0 || c.ParityRowsMax < 0 || c.ParityRowsMax > 3 || (c.ParityRowsMax != 0 && c.ParityRowsMin > c.ParityRowsMax) {
 		return fail(fmt.Errorf("parity_rows_min/max must satisfy 0 <= min <= max <= 3"))
 	}
