@@ -69,6 +69,13 @@ type Topology struct {
 	DHCPEnd        string   `json:"dhcp_end"`
 	DNS            []string `json:"dns,omitempty"`
 	Hosts          []Host   `json:"hosts"`
+	// ClientAuthoritative makes the client own DHCP for the whole segment: the gateway exit answers no DHCP
+	// for any MAC and only advertises the hosts as reservations.
+	ClientAuthoritative bool `json:"client_authoritative,omitempty"`
+	// IndependentGateways makes every exit its own primary gateway: no node hosts the segment broker, none attaches
+	// to another, and a restart of one exit cannot take the LAN down with it. It needs ClientAuthoritative, because
+	// with several gateways the client has to own DHCP and the gateway address (route_lan).
+	IndependentGateways bool `json:"independent_gateways,omitempty"`
 }
 
 // Host is a LAN device with a reserved address. ClientDHCP hosts are answered by the client, not the exit.
@@ -248,7 +255,14 @@ func (f *Fleet) Validate() error {
 			}
 		}
 	}
-	if gateways != 1 {
+	if f.Topology.IndependentGateways {
+		if !f.Topology.ClientAuthoritative {
+			return fmt.Errorf("fleet: topology.independent_gateways requires client_authoritative (the client owns DHCP when every exit is its own gateway)")
+		}
+		if gateways < 1 {
+			return fmt.Errorf("fleet: independent_gateways needs at least one node with the gateway role to anchor the backbone")
+		}
+	} else if gateways != 1 {
 		return fmt.Errorf("fleet: exactly one node must hold the gateway role (found %d)", gateways)
 	}
 	if defaults != 1 {

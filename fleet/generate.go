@@ -51,7 +51,8 @@ func (f *Fleet) RenderExit(name string, id Identity) ([]byte, error) {
 	t := f.Topology
 	l2 := map[string]any{"enabled": true, "segment_id": t.SegmentID}
 	mode := "passthrough"
-	if n.Role == RoleGateway {
+	independent := t.IndependentGateways
+	if n.Role == RoleGateway || independent {
 		mode = "primary"
 		bridge := map[string]any{
 			"address":    t.GatewayAddress,
@@ -60,9 +61,14 @@ func (f *Fleet) RenderExit(name string, id Identity) ([]byte, error) {
 			"dns":        t.DNS,
 			"hosts":      bridgeHosts(t.Hosts),
 		}
+		if t.ClientAuthoritative {
+			bridge["client_authoritative"] = true
+		}
 		l2["bridge"] = bridge
-		l2["segment_listen_address"] = brokerEndpoint
-		l2["segment_members_file"] = MembersFile
+		if !independent {
+			l2["segment_listen_address"] = brokerEndpoint
+			l2["segment_members_file"] = MembersFile
+		}
 	} else {
 		l2["segment_remote_address"] = brokerEndpoint
 		l2["segment_token_file"] = TokenFile
@@ -70,9 +76,13 @@ func (f *Fleet) RenderExit(name string, id Identity) ([]byte, error) {
 	cfg["l2"] = l2
 
 	gwPrefix, _ := netip.ParsePrefix(t.GatewayAddress)
+	authorityID := gw.ExitID
+	if independent {
+		authorityID = n.ExitID // every exit is its own authority; the client owns DHCP
+	}
 	prov := map[string]any{
-		"client_hosts":      clientHosts(t.Hosts),
-		"dhcp_authority_id": gw.ExitID,
+		"client_hosts":      clientHosts(t.Hosts, t.ClientAuthoritative),
+		"dhcp_authority_id": authorityID,
 		"exit_id":           n.ExitID,
 		"gateway_address":   gwPrefix.Addr().String(),
 		"link":              map[string]any{"client_address": t.ClientAddress, "exit_address": gwPrefix.Addr().String(), "mtu": t.MTU},
@@ -102,10 +112,10 @@ func bridgeHosts(hosts []Host) []any {
 	return out
 }
 
-func clientHosts(hosts []Host) []any {
+func clientHosts(hosts []Host, all bool) []any {
 	out := []any{}
 	for _, h := range hosts {
-		if h.ClientDHCP {
+		if h.ClientDHCP || all {
 			out = append(out, map[string]any{"ip": h.IP, "mac": h.MAC, "name": h.Name})
 		}
 	}
