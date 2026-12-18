@@ -122,6 +122,8 @@
     "mtu": 1400,
     "dhcp_start": "10.78.0.100",
     "dhcp_end": "10.78.0.249",
+    "client_authoritative": true,
+    "independent_gateways": true,
     "hosts": [
       {
         "name": "PS5",
