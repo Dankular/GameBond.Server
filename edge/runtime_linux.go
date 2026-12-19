@@ -698,7 +698,11 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 				stateRevision++
 				state, snapshotErr := engine.SnapshotFailoverState(now, stateRevision)
 				if snapshotErr == nil {
-					_ = stateSync.Publish(state)
+					budget := failoverSteadyRepairBudget
+					if draining.Load() {
+						budget = failoverRepairBudget
+					}
+					_ = stateSync.PublishWithRepairBudget(state, budget)
 				}
 				nextStateSync = now.Add(100 * time.Millisecond)
 			}

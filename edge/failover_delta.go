@@ -11,6 +11,11 @@ import (
 // marshalled in full every cycle only to be thrown away.
 const failoverRepairBudget = 8 << 20
 
+// failoverSteadyRepairBudget is what the continuous 100 ms stream carries. A standby only needs the packet numbering and
+// replay windows to take over; the repair cache is a copy of recent traffic (about the size of the traffic itself), so it
+// is sent in full only when the exit announces a drain, and TCP retransmits cover what a hard failure loses.
+const failoverSteadyRepairBudget = 128 << 10
+
 // trimRepairsToBudget keeps the newest repairs whose payloads fit the budget. The input is ordered oldest-first, so
 // the result is a suffix of it (no copy).
 func trimRepairsToBudget(repairs []bond.RepairEntryState, budget int) []bond.RepairEntryState {

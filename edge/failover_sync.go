@@ -99,12 +99,17 @@ func startFailoverStateSync(parent context.Context, cfg *backbone.Config, key, s
 func (s *failoverStateSync) Incoming() <-chan bond.SessionFailoverState { return s.incoming }
 
 func (s *failoverStateSync) Publish(state bond.SessionFailoverState) error {
+	return s.PublishWithRepairBudget(state, failoverRepairBudget)
+}
+
+// PublishWithRepairBudget is Publish with an explicit cap on the repair payload bytes carried.
+func (s *failoverStateSync) PublishWithRepairBudget(state bond.SessionFailoverState, budget int) error {
 	if !state.Full || state.BaseRevision != 0 {
 		s.rejected.Add(1)
 		return bond.ErrRecoveryState
 	}
 	state.Epoch = s.epoch
-	state.Sender.Repairs = trimRepairsToBudget(state.Sender.Repairs, failoverRepairBudget)
+	state.Sender.Repairs = trimRepairsToBudget(state.Sender.Repairs, budget)
 	for _, out := range s.peers {
 		select {
 		case out <- state:

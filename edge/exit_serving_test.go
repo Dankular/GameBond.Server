@@ -24,9 +24,9 @@ func TestStandbyIsNotServingUntilTheClientSendsData(t *testing.T) {
 
 func TestOwnControlTrafficIsNotClientData(t *testing.T) {
 	base := bond.SessionStats{InboundPackets: 10, L2Frames: 7, L2Control: 7}
-	own := base
-	own.OutboundPackets += 5 // the standby's multicast queries
-	if clientDataPackets(own) != clientDataPackets(base) {
+	selfFrame := base
+	selfFrame.OutboundPackets += 5 // the standby's multicast queries
+	if clientDataPackets(selfFrame) != clientDataPackets(base) {
 		t.Fatal("outbound packets must not count as client data")
 	}
 	arp := base
@@ -40,9 +40,15 @@ func TestOwnControlTrafficIsNotClientData(t *testing.T) {
 	if clientDataPackets(data) == clientDataPackets(base) {
 		t.Fatal("an inbound IP packet is client data")
 	}
+	ownL2 := base
+	ownL2.L2Frames++ // a frame this exit emitted itself (multicast query, mDNS): not client data
+	if clientDataPackets(ownL2) != clientDataPackets(base) {
+		t.Fatal("an outbound L2 frame must not count as client data")
+	}
 	frame := base
 	frame.L2Frames++
+	frame.L2InboundData++
 	if clientDataPackets(frame) == clientDataPackets(base) {
-		t.Fatal("a non-control L2 frame is client data")
+		t.Fatal("an inbound non-control L2 frame is client data")
 	}
 }
