@@ -54,6 +54,7 @@ type Config struct {
 	PolicySeed        float64                     `json:"policy_seed"`        // start each line's budget at this fraction of its policy rate (0 = off)
 	RepairFastDup     bool                        `json:"repair_fast_dup"`    // repair requests and resends twice (unproven)
 	SendBatch         bool                        `json:"send_batch"`         // Linux: one sendmmsg per loop pass
+	ShortStriped      bool                        `json:"short_striped"`      // 16-byte striped header once the client advertises it too
 	PriorityHostMax   int                         `json:"priority_host_max_packet"`
 	PathMTU           bool                        `json:"path_mtu_discovery"`
 	Failover          bool                        `json:"failover_replay"`
@@ -1302,6 +1303,7 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 	options.LabMode = c.LabMode
 	options.CompactFrames = c.CompactFrames
 	options.StrictDuplication, options.EvidenceHold, options.PolicySeed, options.RepairFastDup = c.StrictDuplication, c.EvidenceHold, c.PolicySeed, c.RepairFastDup
+	options.ShortStriped = c.ShortStriped
 	if c.PriorityHostMax < 0 || c.PriorityHostMax > 1280 {
 		return fail(fmt.Errorf("priority_host_max_packet must be 0 to 1280"))
 	}
