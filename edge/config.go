@@ -24,45 +24,50 @@ import (
 )
 
 type Config struct {
-	Role         string              `json:"role"`
-	Session      string              `json:"session"`
-	Bind         [][]json.RawMessage `json:"bind"`
-	ClientIP     string              `json:"client_tunnel_ip"`
-	LanTunnelIPs []string            `json:"lan_tunnel_ips"`
-	TunName      string              `json:"tun_name"`
-	MTU          int                 `json:"mtu"`
-	Bonding      bool                `json:"bonding_mode"`
-	Redundant    bool                `json:"redundant_mode"`
-	DirectPriority   bool                        `json:"direct_priority"`
-	BulkRate         float64                     `json:"bulk_rate_mbps"`
-	InitialRate      float64                     `json:"bonding_initial_rate_mbps"`
-	MaximumRate      float64                     `json:"bonding_max_rate_mbps"`
-	ReorderMS        float64                     `json:"reorder_timeout_ms"`
-	GamePorts        []uint16                    `json:"game_udp_ports"`
-	Queues           map[string]bond.QueuePolicy `json:"queues"`
-	QoS              bond.QoSSettings            `json:"adaptive_qos"`
-	Admin            json.RawMessage             `json:"admin"`
-	Security         json.RawMessage             `json:"security"`
-	RemoteAccess     json.RawMessage             `json:"remote_access"`
-	LossTracking     bool                        `json:"loss_tracking"`
-	DelayControl     bool                        `json:"delay_control"`
-	DelayAssertive   bool                        `json:"delay_assertive"`
-	LabMode          bool                        `json:"lab_mode"`
-	CompactFrames    bool                        `json:"compact_frames"`
-	PriorityHostMax  int                         `json:"priority_host_max_packet"`
-	PathMTU          bool                        `json:"path_mtu_discovery"`
-	Failover         bool                        `json:"failover_replay"`
-	FlowPinning      bool                        `json:"flow_pinning"`
-	StripeAbove      float64                     `json:"stripe_above_mbps"`
-	FastLaneAbove    float64                     `json:"fast_lane_above_mbps"`
-	CoDel            bool                        `json:"codel"`
-	Protection       string                      `json:"protection"` // ignored: every packet is always duplicated
-	ParityRowsMin    int                         `json:"parity_rows_min"`
-	ParityRowsMax    int                         `json:"parity_rows_max"`
-	L2               *L2Config                   `json:"l2"`
-	ExitBackbone     *backbone.Config            `json:"exit_backbone,omitempty"`
-	Provisioning     *bond.GatewayProvisioning   `json:"provisioning,omitempty"`
-	Iperf            []IperfListenerConfig       `json:"iperf,omitempty"`
+	Role              string                      `json:"role"`
+	Session           string                      `json:"session"`
+	Bind              [][]json.RawMessage         `json:"bind"`
+	ClientIP          string                      `json:"client_tunnel_ip"`
+	LanTunnelIPs      []string                    `json:"lan_tunnel_ips"`
+	TunName           string                      `json:"tun_name"`
+	MTU               int                         `json:"mtu"`
+	Bonding           bool                        `json:"bonding_mode"`
+	Redundant         bool                        `json:"redundant_mode"`
+	DirectPriority    bool                        `json:"direct_priority"`
+	BulkRate          float64                     `json:"bulk_rate_mbps"`
+	InitialRate       float64                     `json:"bonding_initial_rate_mbps"`
+	MaximumRate       float64                     `json:"bonding_max_rate_mbps"`
+	ReorderMS         float64                     `json:"reorder_timeout_ms"`
+	GamePorts         []uint16                    `json:"game_udp_ports"`
+	Queues            map[string]bond.QueuePolicy `json:"queues"`
+	QoS               bond.QoSSettings            `json:"adaptive_qos"`
+	Admin             json.RawMessage             `json:"admin"`
+	Security          json.RawMessage             `json:"security"`
+	RemoteAccess      json.RawMessage             `json:"remote_access"`
+	LossTracking      bool                        `json:"loss_tracking"`
+	DelayControl      bool                        `json:"delay_control"`
+	DelayAssertive    bool                        `json:"delay_assertive"`
+	LabMode           bool                        `json:"lab_mode"`
+	CompactFrames     bool                        `json:"compact_frames"`
+	StrictDuplication bool                        `json:"strict_duplication"` // every line carries every packet
+	EvidenceHold      bool                        `json:"evidence_hold"`      // TCP waits behind a hole for its twin on the other line
+	PolicySeed        float64                     `json:"policy_seed"`        // start each line's budget at this fraction of its policy rate (0 = off)
+	RepairFastDup     bool                        `json:"repair_fast_dup"`    // repair requests and resends twice (unproven)
+	SendBatch         bool                        `json:"send_batch"`         // Linux: one sendmmsg per loop pass
+	PriorityHostMax   int                         `json:"priority_host_max_packet"`
+	PathMTU           bool                        `json:"path_mtu_discovery"`
+	Failover          bool                        `json:"failover_replay"`
+	FlowPinning       bool                        `json:"flow_pinning"`
+	StripeAbove       float64                     `json:"stripe_above_mbps"`
+	FastLaneAbove     float64                     `json:"fast_lane_above_mbps"`
+	CoDel             bool                        `json:"codel"`
+	Protection        string                      `json:"protection"` // ignored: every packet is always duplicated
+	ParityRowsMin     int                         `json:"parity_rows_min"`
+	ParityRowsMax     int                         `json:"parity_rows_max"`
+	L2                *L2Config                   `json:"l2"`
+	ExitBackbone      *backbone.Config            `json:"exit_backbone,omitempty"`
+	Provisioning      *bond.GatewayProvisioning   `json:"provisioning,omitempty"`
+	Iperf             []IperfListenerConfig       `json:"iperf,omitempty"`
 }
 
 // IperfListenerConfig opts a node into a private-address benchmark listener.
@@ -1296,6 +1301,7 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 	options.DelayAssertive = c.DelayAssertive
 	options.LabMode = c.LabMode
 	options.CompactFrames = c.CompactFrames
+	options.StrictDuplication, options.EvidenceHold, options.PolicySeed, options.RepairFastDup = c.StrictDuplication, c.EvidenceHold, c.PolicySeed, c.RepairFastDup
 	if c.PriorityHostMax < 0 || c.PriorityHostMax > 1280 {
 		return fail(fmt.Errorf("priority_host_max_packet must be 0 to 1280"))
 	}
