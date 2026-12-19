@@ -36,6 +36,9 @@ var provisioningControls = struct {
 // UpdateGatewayProvisioning queues an authenticated topology assignment for
 // the packet-loop actor owning sessionID. Older or repeated revisions are
 // ignored so config reloads are safe to repeat.
+// serverSpinWindow is how close to the next paced release the loop stops sleeping (the client uses the same).
+const serverSpinWindow = time.Millisecond
+
 func UpdateGatewayProvisioning(sessionID string, provisioning *bond.GatewayProvisioning) error {
 	if len(sessionID) != 32 || provisioning == nil {
 		return errors.New("provisioning update requires a session ID and assignment")
@@ -549,6 +552,12 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 		}
 		if wait > 2 {
 			wait = 2
+		}
+		// epoll_wait takes whole milliseconds, so a paced release due in a fraction of one would wake up to a
+		// millisecond late, and every wake releases only the packets then due: that capped downloads near 20 Mbit/s
+		// in the emulation. With packets queued and the release closer than serverSpinWindow, poll without blocking.
+		if wait > 0 && next.Sub(now) < serverSpinWindow && engine.Transmit.Stats().QueuedPackets > 0 {
+			wait = 0
 		}
 		n, err := unix.EpollWait(poller, events, wait)
 		if err == unix.EINTR {
