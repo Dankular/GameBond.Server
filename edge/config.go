@@ -64,6 +64,8 @@ type Config struct {
 	// SpinWindowUS: while a paced backlog is queued, a release due within this many microseconds is waited for by polling
 	// instead of a 1 ms epoll sleep (0 = off, max 2000). Costs CPU only while a backlog is due.
 	SpinWindowUS  int                       `json:"spin_window_us"`
+	// PprofAddr serves on-demand CPU/alloc profiles on a loopback address (e.g. 127.0.0.1:6060); empty = off.
+	PprofAddr string `json:"pprof_addr"`
 	CoDel         bool                      `json:"codel"` // ignored: CoDel was removed (it dropped packets the pacer had merely held); kept so old configs load
 	Protection    string                    `json:"protection"` // ignored: every packet is always duplicated
 	ParityRowsMin int                       `json:"parity_rows_min"`
@@ -1299,6 +1301,9 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 	options.FastLaneAbove = c.FastLaneAbove
 	if c.SpinWindowUS < 0 || c.SpinWindowUS > 2000 {
 		return fail(fmt.Errorf("spin_window_us must be 0..2000"))
+	}
+	if c.PprofAddr != "" && !loopbackAddr(c.PprofAddr) {
+		return fail(fmt.Errorf("pprof_addr must be a loopback host:port"))
 	}
 	if c.ParityRowsMin < 0 || c.ParityRowsMax < 0 || c.ParityRowsMax > 3 || (c.ParityRowsMax != 0 && c.ParityRowsMin > c.ParityRowsMax) {
 		return fail(fmt.Errorf("parity_rows_min/max must satisfy 0 <= min <= max <= 3"))
