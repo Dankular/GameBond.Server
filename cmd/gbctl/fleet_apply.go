@@ -33,6 +33,9 @@ func fleetApply(args []string) error {
 	sshArgs := fs.String("ssh-args", "-i "+filepath.ToSlash(filepath.Join(home, ".ssh", "privkey_from_ppk")), "extra ssh arguments")
 	overlay := fs.String("overlay", "compose.backbone.legacy.yaml", "compose overlay every exit uses for the backbone")
 	registry := fs.String("registry-from", "", "node whose /root/.docker/config.json is used to pull the image (default: first non-gateway node)")
+	sequential := fs.Bool("sequential", false, "apply the nodes one at a time in -only order, stopping at the first failure (a rolling deploy: later nodes are untouched when an earlier one fails)")
+	keysLive := fs.Bool("keys-live", false, "take each node's WireGuard private key from the node itself instead of -keys, so no key file has to leave the machine that holds it")
+	drainWait := fs.Duration("drain-wait", 0, "before restarting each node, tell it to announce that it is draining (SIGWINCH) and wait this long, so a client carrying traffic moves to a ready exit first; 0 = off. Needs the running image to have the drain handler (an older one ignores the signal)")
 	wait := fs.Duration("health-wait", 120*time.Second, "how long each container has to become healthy")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -41,8 +44,8 @@ func fleetApply(args []string) error {
 	if err != nil {
 		return err
 	}
-	if *image == "" || *keys == "" {
-		return fmt.Errorf("apply needs -image and -keys")
+	if *image == "" || (*keys == "" && !*keysLive) {
+		return fmt.Errorf("apply needs -image and either -keys or -keys-live")
 	}
 	overlayData, err := os.ReadFile(*overlay)
 	if err != nil {
@@ -146,8 +149,7 @@ func fleetApply(args []string) error {
 
 	results := make(chan outcome, len(f.Nodes))
 	var wg sync.WaitGroup
-	for i := range f.Nodes {
-		n := &f.Nodes[i]
+	for _, n := range applyOrder(f, *only, *sequential) {
 		if len(want) > 0 && !want[n.Name] {
 			continue
 		}
@@ -155,9 +157,14 @@ func fleetApply(args []string) error {
 		if err != nil {
 			return err
 		}
-		key, err := os.ReadFile(filepath.Join(*keys, n.Name+".wg.key"))
-		if err != nil {
-			return fmt.Errorf("private key for %s: %w", n.Name, err)
+		var key []byte
+		if *keysLive {
+			key, err = read(hostOf(n), secretsDir(n)+"/wg.key")
+		} else {
+			key, err = os.ReadFile(filepath.Join(*keys, n.Name+".wg.key"))
+		}
+		if err != nil || len(strings.TrimSpace(string(key))) == 0 {
+			return fmt.Errorf("private key for %s: %v", n.Name, err)
 		}
 		files := []exitops.ManagedFile{
 			{Path: fleet.FirewallUnitPath, Data: fleet.FirewallUnit(), Mode: "644", After: "systemctl daemon-reload"},
@@ -184,11 +191,30 @@ func fleetApply(args []string) error {
 				fmt.Printf("[%s] "+format+"\n", append([]any{n.Name}, a...)...)
 			},
 		}
+		deploy := func() error {
+			if *drainWait > 0 && !*dry {
+				// Make before break: the exit says it is going away, the client moves to a ready exit, then it restarts.
+				if _, derr := hostOf(n).Run(ctx, "docker kill -s WINCH "+n.Deploy.Container, nil, 30*time.Second); derr != nil {
+					fmt.Printf("[%s] drain request failed (%v); restarting without it\n", n.Name, derr)
+				} else {
+					fmt.Printf("[%s] draining; waiting %s for clients to move\n", n.Name, *drainWait)
+					time.Sleep(*drainWait)
+				}
+			}
+			res, err := (&exitops.Deployer{Host: hostOf(n)}).Deploy(ctx, node, opts)
+			results <- outcome{n.Name, res, err}
+			return err
+		}
+		if *sequential {
+			if err := deploy(); err != nil {
+				break // the failed node restored itself; the nodes after it are not touched
+			}
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res, err := (&exitops.Deployer{Host: hostOf(n)}).Deploy(ctx, node, opts)
-			results <- outcome{n.Name, res, err}
+			_ = deploy()
 		}()
 	}
 	wg.Wait()
@@ -262,4 +288,25 @@ func allEstablished(f *fleet.Fleet, n *fleet.Node, summary string) bool {
 		}
 	}
 	return true
+}
+
+// applyOrder is the order nodes are applied in. Concurrent applies keep the fleet order. A sequential (rolling) apply
+// follows the order the operator gave in -only, so the exit carrying traffic can be put last.
+func applyOrder(f *fleet.Fleet, only string, sequential bool) []*fleet.Node {
+	var out []*fleet.Node
+	if sequential && strings.TrimSpace(only) != "" {
+		for _, name := range strings.Split(only, ",") {
+			name = strings.TrimSpace(name)
+			for i := range f.Nodes {
+				if f.Nodes[i].Name == name {
+					out = append(out, &f.Nodes[i])
+				}
+			}
+		}
+		return out
+	}
+	for i := range f.Nodes {
+		out = append(out, &f.Nodes[i])
+	}
+	return out
 }
