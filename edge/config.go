@@ -24,45 +24,49 @@ import (
 )
 
 type Config struct {
-	Role         string              `json:"role"`
-	Session      string              `json:"session"`
-	Bind         [][]json.RawMessage `json:"bind"`
-	ClientIP     string              `json:"client_tunnel_ip"`
-	LanTunnelIPs []string            `json:"lan_tunnel_ips"`
-	TunName      string              `json:"tun_name"`
-	MTU          int                 `json:"mtu"`
-	Bonding      bool                `json:"bonding_mode"`
-	Redundant    bool                `json:"redundant_mode"`
-	DirectPriority   bool                        `json:"direct_priority"`
-	BulkRate         float64                     `json:"bulk_rate_mbps"`
-	InitialRate      float64                     `json:"bonding_initial_rate_mbps"`
-	MaximumRate      float64                     `json:"bonding_max_rate_mbps"`
-	ReorderMS        float64                     `json:"reorder_timeout_ms"`
-	GamePorts        []uint16                    `json:"game_udp_ports"`
-	Queues           map[string]bond.QueuePolicy `json:"queues"`
-	QoS              bond.QoSSettings            `json:"adaptive_qos"`
-	Admin            json.RawMessage             `json:"admin"`
-	Security         json.RawMessage             `json:"security"`
-	RemoteAccess     json.RawMessage             `json:"remote_access"`
-	LossTracking     bool                        `json:"loss_tracking"`
-	DelayControl     bool                        `json:"delay_control"`
-	DelayAssertive   bool                        `json:"delay_assertive"`
-	LabMode          bool                        `json:"lab_mode"`
-	CompactFrames    bool                        `json:"compact_frames"`
-	PriorityHostMax  int                         `json:"priority_host_max_packet"`
-	PathMTU          bool                        `json:"path_mtu_discovery"`
-	Failover         bool                        `json:"failover_replay"`
-	FlowPinning      bool                        `json:"flow_pinning"`
-	StripeAbove      float64                     `json:"stripe_above_mbps"`
-	FastLaneAbove    float64                     `json:"fast_lane_above_mbps"`
-	CoDel            bool                        `json:"codel"`
-	Protection       string                      `json:"protection"` // ignored: every packet is always duplicated
-	ParityRowsMin    int                         `json:"parity_rows_min"`
-	ParityRowsMax    int                         `json:"parity_rows_max"`
-	L2               *L2Config                   `json:"l2"`
-	ExitBackbone     *backbone.Config            `json:"exit_backbone,omitempty"`
-	Provisioning     *bond.GatewayProvisioning   `json:"provisioning,omitempty"`
-	Iperf            []IperfListenerConfig       `json:"iperf,omitempty"`
+	Role              string                      `json:"role"`
+	Session           string                      `json:"session"`
+	Bind              [][]json.RawMessage         `json:"bind"`
+	ClientIP          string                      `json:"client_tunnel_ip"`
+	LanTunnelIPs      []string                    `json:"lan_tunnel_ips"`
+	TunName           string                      `json:"tun_name"`
+	MTU               int                         `json:"mtu"`
+	Bonding           bool                        `json:"bonding_mode"`
+	Redundant         bool                        `json:"redundant_mode"`
+	DirectPriority    bool                        `json:"direct_priority"`
+	BulkRate          float64                     `json:"bulk_rate_mbps"`
+	InitialRate       float64                     `json:"bonding_initial_rate_mbps"`
+	MaximumRate       float64                     `json:"bonding_max_rate_mbps"`
+	ReorderMS         float64                     `json:"reorder_timeout_ms"`
+	GamePorts         []uint16                    `json:"game_udp_ports"`
+	Queues            map[string]bond.QueuePolicy `json:"queues"`
+	QoS               bond.QoSSettings            `json:"adaptive_qos"`
+	Admin             json.RawMessage             `json:"admin"`
+	Security          json.RawMessage             `json:"security"`
+	RemoteAccess      json.RawMessage             `json:"remote_access"`
+	LossTracking      bool                        `json:"loss_tracking"`
+	DelayControl      bool                        `json:"delay_control"`
+	DelayAssertive    bool                        `json:"delay_assertive"`
+	LabMode           bool                        `json:"lab_mode"`
+	CompactFrames     bool                        `json:"compact_frames"`
+	PriorityHostMax   int                         `json:"priority_host_max_packet"`
+	PathMTU           bool                        `json:"path_mtu_discovery"`
+	Failover          bool                        `json:"failover_replay"`
+	FlowPinning       bool                        `json:"flow_pinning"`
+	StripeAbove       float64                     `json:"stripe_above_mbps"`
+	FastLaneAbove     float64                     `json:"fast_lane_above_mbps"`
+	StrictDuplication bool                        `json:"strict_duplication"`
+	// SpinWindowUS: while a paced backlog is queued, a release due within this many microseconds is waited for by polling
+	// instead of a 1 ms epoll sleep (0 = off, max 2000). Costs CPU only while a backlog is due.
+	SpinWindowUS  int                       `json:"spin_window_us"`
+	CoDel         bool                      `json:"codel"`
+	Protection    string                    `json:"protection"` // ignored: every packet is always duplicated
+	ParityRowsMin int                       `json:"parity_rows_min"`
+	ParityRowsMax int                       `json:"parity_rows_max"`
+	L2            *L2Config                 `json:"l2"`
+	ExitBackbone  *backbone.Config          `json:"exit_backbone,omitempty"`
+	Provisioning  *bond.GatewayProvisioning `json:"provisioning,omitempty"`
+	Iperf         []IperfListenerConfig     `json:"iperf,omitempty"`
 }
 
 // IperfListenerConfig opts a node into a private-address benchmark listener.
@@ -1288,6 +1292,10 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 		return fail(fmt.Errorf("fast_lane_above_mbps must be 0..1000"))
 	}
 	options.FastLaneAbove = c.FastLaneAbove
+	options.StrictDuplication = c.StrictDuplication
+	if c.SpinWindowUS < 0 || c.SpinWindowUS > 2000 {
+		return fail(fmt.Errorf("spin_window_us must be 0..2000"))
+	}
 	if c.ParityRowsMin < 0 || c.ParityRowsMax < 0 || c.ParityRowsMax > 3 || (c.ParityRowsMax != 0 && c.ParityRowsMin > c.ParityRowsMax) {
 		return fail(fmt.Errorf("parity_rows_min/max must satisfy 0 <= min <= max <= 3"))
 	}

@@ -543,13 +543,7 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 	reportAt := next.Add(time.Second)
 	for ctx.Err() == nil {
 		now := time.Now()
-		wait := int((next.Sub(now) + time.Millisecond - 1) / time.Millisecond)
-		if wait < 0 {
-			wait = 0
-		}
-		if wait > 2 {
-			wait = 2
-		}
+		wait := pumpWaitMillis(now, next, engine.Transmit.Stats().QueuedPackets, time.Duration(c.SpinWindowUS)*time.Microsecond)
 		n, err := unix.EpollWait(poller, events, wait)
 		if err == unix.EINTR {
 			continue
