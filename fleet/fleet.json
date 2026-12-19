@@ -44,6 +44,7 @@
     "reorder_timeout_ms": 15,
     "role": "server",
     "pprof_addr": "127.0.0.1:6060",
+    "spin_window_us": 1000,
     "stripe_above_mbps": 0,
     "tun_name": "gamebond0"
   },
