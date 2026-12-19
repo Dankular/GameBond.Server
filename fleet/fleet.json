@@ -44,7 +44,6 @@
     "redundant_mode": false,
     "reorder_timeout_ms": 15,
     "role": "server",
-    "spin_window_us": 1000,
     "stripe_above_mbps": 0,
     "tun_name": "gamebond0"
   },

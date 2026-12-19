@@ -194,7 +194,7 @@ func fleetApply(args []string) error {
 		deploy := func() error {
 			if *drainWait > 0 && !*dry {
 				// Make before break: the exit says it is going away, the client moves to a ready exit, then it restarts.
-				if _, derr := hostOf(n).Run(ctx, "docker kill -s WINCH "+n.Deploy.Container, nil, 30*time.Second); derr != nil {
+				if _, derr := hostOf(n).Run(ctx, drainCommand(n.Deploy.Container), nil, 30*time.Second); derr != nil {
 					fmt.Printf("[%s] drain request failed (%v); restarting without it\n", n.Name, derr)
 				} else {
 					fmt.Printf("[%s] draining; waiting %s for clients to move\n", n.Name, *drainWait)
@@ -309,4 +309,10 @@ func applyOrder(f *fleet.Fleet, only string, sequential bool) []*fleet.Node {
 		out = append(out, &f.Nodes[i])
 	}
 	return out
+}
+
+// drainCommand signals the exit process itself. The container's PID 1 is tini and then an entrypoint script, so
+// `docker kill` would reach the script and not the exit; this walks /proc for the process named gamebond-native* instead.
+func drainCommand(container string) string {
+	return "docker exec " + container + ` sh -c 'for p in /proc/[0-9]*; do read c < $p/comm 2>/dev/null; case "$c" in gamebond-native*) kill -WINCH ${p#/proc/};; esac; done'`
 }
