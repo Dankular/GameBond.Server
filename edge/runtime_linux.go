@@ -476,6 +476,12 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 		}
 		return unix.Sendto(sock, d.Frame, unix.MSG_DONTWAIT, &unix.SockaddrInet4{Port: int(d.Endpoint.Port()), Addr: d.Endpoint.Addr().As4()})
 	}
+	// flushWrites sends any frames the batcher holds; a no-op unless send_batch is on.
+	flushWrites := func() error { return nil }
+	if c.SendBatch {
+		batcher := newSendBatcher(sock)
+		write, flushWrites = batcher.write, batcher.flush
+	}
 	provisioningUpdates := make(chan *bond.GatewayProvisioning, 1)
 	provisioningID := hex.EncodeToString(session)
 	initialProvisioning := c.Provisioning
@@ -545,6 +551,9 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 	for ctx.Err() == nil {
 		now := time.Now()
 		wait := pumpWaitMillis(now, next, engine.Transmit.Stats().QueuedPackets, time.Duration(c.SpinWindowUS)*time.Microsecond)
+		if err := flushWrites(); err != nil && !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.ENOBUFS) {
+			return err
+		}
 		n, err := unix.EpollWait(poller, events, wait)
 		if err == unix.EINTR {
 			continue

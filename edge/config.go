@@ -49,13 +49,18 @@ type Config struct {
 	DelayAssertive    bool                        `json:"delay_assertive"`
 	LabMode           bool                        `json:"lab_mode"`
 	CompactFrames     bool                        `json:"compact_frames"`
+	StrictDuplication bool                        `json:"strict_duplication"` // every line carries every packet
+	EvidenceHold      bool                        `json:"evidence_hold"`      // TCP waits behind a hole for its twin on the other line
+	PolicySeed        float64                     `json:"policy_seed"`        // start each line's budget at this fraction of its policy rate (0 = off)
+	RepairFastDup     bool                        `json:"repair_fast_dup"`    // repair requests and resends twice (unproven)
+	SendBatch         bool                        `json:"send_batch"`         // Linux: one sendmmsg per loop pass
+	ShortStriped      bool                        `json:"short_striped"`      // 16-byte striped header once the client advertises it too
 	PriorityHostMax   int                         `json:"priority_host_max_packet"`
 	PathMTU           bool                        `json:"path_mtu_discovery"`
 	Failover          bool                        `json:"failover_replay"`
 	FlowPinning       bool                        `json:"flow_pinning"`
 	StripeAbove       float64                     `json:"stripe_above_mbps"`
 	FastLaneAbove     float64                     `json:"fast_lane_above_mbps"`
-	StrictDuplication bool                        `json:"strict_duplication"`
 	// SpinWindowUS: while a paced backlog is queued, a release due within this many microseconds is waited for by polling
 	// instead of a 1 ms epoll sleep (0 = off, max 2000). Costs CPU only while a backlog is due.
 	SpinWindowUS  int                       `json:"spin_window_us"`
@@ -1292,7 +1297,6 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 		return fail(fmt.Errorf("fast_lane_above_mbps must be 0..1000"))
 	}
 	options.FastLaneAbove = c.FastLaneAbove
-	options.StrictDuplication = c.StrictDuplication
 	if c.SpinWindowUS < 0 || c.SpinWindowUS > 2000 {
 		return fail(fmt.Errorf("spin_window_us must be 0..2000"))
 	}
@@ -1304,6 +1308,8 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 	options.DelayAssertive = c.DelayAssertive
 	options.LabMode = c.LabMode
 	options.CompactFrames = c.CompactFrames
+	options.StrictDuplication, options.EvidenceHold, options.PolicySeed, options.RepairFastDup = c.StrictDuplication, c.EvidenceHold, c.PolicySeed, c.RepairFastDup
+	options.ShortStriped = c.ShortStriped
 	if c.PriorityHostMax < 0 || c.PriorityHostMax > 1280 {
 		return fail(fmt.Errorf("priority_host_max_packet must be 0 to 1280"))
 	}
