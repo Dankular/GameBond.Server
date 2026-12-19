@@ -82,8 +82,12 @@ func TestVRRPBFDRequiresIndependentReachableTargetAndValidTimers(t *testing.T) {
 		bad := sampleVRRPConfig()
 		bad.VRRP.BFD = &VRRPBFDConfig{Enabled: true, Neighbor: "192.0.2.254", MinIntervalMS: 100, Multiplier: 3}
 		mutate(bad.VRRP.BFD)
+		// Validate checks the neighbor's family, independence and timers; whether it is on the interface subnet is
+		// validateVRRPAddressesOnSubnet's job, so a bad config must be refused by one of the two.
 		if err := bad.VRRP.Validate(bad.Interfaces); err == nil {
-			t.Fatalf("invalid BFD configuration accepted: %#v", bad.VRRP.BFD)
+			if err = validateVRRPAddressesOnSubnet(bad.VRRP, netip.MustParsePrefix("192.0.2.0/24")); err == nil {
+				t.Fatalf("invalid BFD configuration accepted: %#v", bad.VRRP.BFD)
+			}
 		}
 	}
 }

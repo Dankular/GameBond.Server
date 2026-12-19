@@ -7,6 +7,11 @@ import (
 )
 
 func TestUDPMappingAndDeviceEndpointUseIPv6(t *testing.T) {
+	if probe, err := net.ListenPacket("udp6", "[::1]:0"); err != nil {
+		t.Skip("this kernel has no IPv6:", err)
+	} else {
+		probe.Close()
+	}
 	g, _ := newTestGateway(t, func(cfg *Config) {
 		cfg.IPv6Address = netip.MustParsePrefix("2001:db8:1::1/64")
 	})

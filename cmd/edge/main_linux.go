@@ -556,6 +556,15 @@ func loadSegmentAuthorizations(l2 *edge.L2Config) (map[string]edge.SegmentSocket
 	if len(l2.Bridge.VLANs) == 0 {
 		gatewayVLAN := l2.ExitVLAN.AccessVLAN
 		for identity, authorization := range authorizations {
+			// A member on a private-VLAN secondary VLAN reaches the gateway through the primary/secondary mapping
+			// (validated above), and an MVR receiver sits on its own VLAN while the exit is the multicast VLAN, so
+			// neither needs to admit the gateway VLAN itself.
+			if authorization.Port.PVLANPrimaryVLAN == gatewayVLAN && gatewayVLAN != 0 {
+				continue
+			}
+			if mvrReceiverOnMulticastExit(l2.MVR, gatewayVLAN, authorization.Port.VLAN) {
+				continue
+			}
 			if !segmentPortAdmitsVLAN(authorization.Port.VLAN, gatewayVLAN) {
 				return nil, fmt.Errorf("segment member %q does not admit gateway VLAN %d", identity, gatewayVLAN)
 			}
@@ -1051,4 +1060,18 @@ func controlLoop(ctx context.Context, configPath, sessionID string, initialProvi
 			}
 		}
 	}
+}
+
+// mvrReceiverOnMulticastExit reports whether the exit VLAN is the MVR multicast VLAN and the member's access VLAN is
+// one of the MVR receiver VLANs: such a member receives the multicast VLAN's streams without being on that VLAN.
+func mvrReceiverOnMulticastExit(mvr *bond.L2MVRConfig, exitVLAN uint16, member bond.L2VLANPolicy) bool {
+	if mvr == nil || mvr.MulticastVLAN != exitVLAN || member.AccessVLAN == 0 {
+		return false
+	}
+	for _, group := range mvr.Groups {
+		if group.ReceiverVLAN == member.AccessVLAN {
+			return true
+		}
+	}
+	return false
 }

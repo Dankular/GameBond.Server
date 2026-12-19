@@ -195,7 +195,7 @@ func TestLoadSegmentAuthorizationsRequiresUniquePerSessionEAPOLTAPs(t *testing.T
 	}
 	second.EAPOLTapName = first.EAPOLTapName
 	writeMembers(first, second)
-	if _, err := loadSegmentAuthorizations(l2); err == nil || !strings.Contains(err.Error(), "duplicate eapol_tap_name") {
+	if _, err := loadSegmentAuthorizations(l2); err == nil || !strings.Contains(err.Error(), "used by more than one attachment") {
 		t.Fatalf("duplicate TAP assignment was not rejected: %v", err)
 	}
 	second.EAPOLTapName = "gb-auth-b"
@@ -203,5 +203,27 @@ func TestLoadSegmentAuthorizationsRequiresUniquePerSessionEAPOLTAPs(t *testing.T
 	writeMembers(first, second)
 	if _, err := loadSegmentAuthorizations(l2); err == nil || !strings.Contains(err.Error(), "access VLAN") {
 		t.Fatalf("trunk MACAuth member was not rejected: %v", err)
+	}
+}
+
+func TestLoadSegmentAuthorizationsStillRejectsAMemberThatCannotReachTheGateway(t *testing.T) {
+	member := edge.L2SegmentMember{Identity: "session-000102030405060708090a0b0c0d0e0f", TokenHex: strings.Repeat("ab", 32), VLAN: bond.L2VLANPolicy{AccessVLAN: 10}}
+	data, err := json.Marshal([]edge.L2SegmentMember{member})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "members.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// No PVLAN mapping and no MVR: a member on VLAN 10 cannot reach a gateway on VLAN 100.
+	l2 := &edge.L2Config{SegmentMembersFile: path, ExitVLAN: bond.L2VLANPolicy{AccessVLAN: 100}, Bridge: &edge.L2Bridge{}}
+	if _, err := loadSegmentAuthorizations(l2); err == nil || !strings.Contains(err.Error(), "does not admit gateway VLAN") {
+		t.Fatalf("member that cannot reach the gateway was accepted: %v", err)
+	}
+	// An MVR receiver VLAN on the multicast exit is the exception.
+	l2.MVR = &bond.L2MVRConfig{MulticastVLAN: 100, Groups: []bond.L2MVRGroup{{Group: netip.MustParseAddr("239.3.3.3"), ReceiverVLAN: 10}}}
+	if _, err := loadSegmentAuthorizations(l2); err != nil {
+		t.Fatalf("MVR receiver on the multicast exit rejected: %v", err)
 	}
 }

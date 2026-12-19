@@ -37,10 +37,12 @@ func TestStandalonePVLANConfigAppliesTunnelToGatewayTagRewrite(t *testing.T) {
 		Bridge: &L2Bridge{Address: "10.78.0.1/24", PrivateVLAN: 7},
 	}
 	switcher := l2Switch(config, "gbpvlan0")
+	// Both ports are access ports: frames cross them untagged, and the isolated port's secondary VLAN 20 is
+	// rewritten to the gateway's primary VLAN 10 inside the switch.
 	frame := []byte{
 		0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 		0x02, 0, 0, 0, 0, 1,
-		0x81, 0x00, 0, 20, 0x08, 0x00,
+		0x08, 0x00,
 	}
 	frame = append(frame, make([]byte, 46)...)
 	verdict := switcher.Forward(l2PortTunnel, frame, time.Unix(1, 0))
@@ -48,8 +50,13 @@ func TestStandalonePVLANConfigAppliesTunnelToGatewayTagRewrite(t *testing.T) {
 		t.Fatalf("isolated PVLAN broadcast should reach only the promiscuous gateway: %+v", verdict)
 	}
 	egress := verdict.FrameFor(l2PortTap, frame)
-	if len(egress) < 18 || egress[14] != 0 || egress[15] != 10 {
-		t.Fatalf("gateway egress tag = %v, want primary VLAN 10", egress[12:16])
+	if len(egress) != len(frame) || egress[12] != 0x08 || egress[13] != 0x00 {
+		t.Fatalf("gateway access port must receive the frame untagged, got % x", egress[:min(len(egress), 18)])
+	}
+	// An access port does not accept a frame that already carries another VLAN's tag.
+	tagged := append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0, 0, 0, 0, 1, 0x81, 0x00, 0, 20}, frame[12:]...)
+	if v := switcher.Forward(l2PortTunnel, tagged, time.Unix(2, 0)); v.Drop != bond.L2DropVLAN {
+		t.Fatalf("tagged frame on an access port should be vlan_filtered, got %+v", v)
 	}
 }
 
