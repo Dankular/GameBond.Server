@@ -64,7 +64,7 @@ type Config struct {
 	// SpinWindowUS: while a paced backlog is queued, a release due within this many microseconds is waited for by polling
 	// instead of a 1 ms epoll sleep (0 = off, max 2000). Costs CPU only while a backlog is due.
 	SpinWindowUS  int                       `json:"spin_window_us"`
-	CoDel         bool                      `json:"codel"`
+	CoDel         bool                      `json:"codel"` // ignored: CoDel was removed (it dropped packets the pacer had merely held); kept so old configs load
 	Protection    string                    `json:"protection"` // ignored: every packet is always duplicated
 	ParityRowsMin int                       `json:"parity_rows_min"`
 	ParityRowsMax int                       `json:"parity_rows_max"`
@@ -1288,7 +1288,7 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 	options.GamePorts = c.GamePorts
 	options.QoS = c.QoS
 	options.LossTracking, options.PathMTUDiscovery, options.FailoverReplay = c.LossTracking, c.PathMTU, c.Failover
-	options.FlowPinning, options.CoDel = c.FlowPinning, c.CoDel
+	options.FlowPinning = c.FlowPinning
 	if c.StripeAbove < 0 || c.StripeAbove > 1000 {
 		return fail(fmt.Errorf("stripe_above_mbps must be 0..1000"))
 	}

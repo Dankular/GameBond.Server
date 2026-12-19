@@ -167,7 +167,7 @@ func TestDriftReportsExactlyWhatDiffers(t *testing.T) {
 	var m map[string]any
 	_ = json.Unmarshal(raw, &m)
 	m["bonding_max_rate_mbps"] = 4.0
-	delete(m, "codel")
+	delete(m, "delay_control")
 	m["extra_hand_edit"] = true
 	bad, _ := json.Marshal(m)
 	d, err := f.Drift("apps", bad)
@@ -175,7 +175,7 @@ func TestDriftReportsExactlyWhatDiffers(t *testing.T) {
 		t.Fatal(err)
 	}
 	joined := strings.Join(d, "\n")
-	for _, want := range []string{"bonding_max_rate_mbps", "codel", "extra_hand_edit"} {
+	for _, want := range []string{"bonding_max_rate_mbps", "delay_control", "extra_hand_edit"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("drift report missed %s:\n%s", want, joined)
 		}

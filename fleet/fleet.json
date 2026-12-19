@@ -6,7 +6,6 @@
     "bonding_mode": true,
     "bulk_rate_mbps": 0,
     "client_tunnel_ip": "10.77.0.2",
-    "codel": false,
     "delay_assertive": true,
     "delay_control": true,
     "direct_priority": true,
