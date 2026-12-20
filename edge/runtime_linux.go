@@ -391,8 +391,17 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 	// Keep it unnegotiated until the Core release containing UDPWithOuterECN lands.
 	// The update probe drops this file just before it replaces the container, so clients can
 	// tell a planned restart from an outage.
+	// The receiver asks for the state on every announce, which is hot; a stat() each time was ~5% of the exit's CPU
+	// under load. The marker only appears just before a planned restart, so a 250 ms old answer is as good.
+	var updatingChecked atomic.Int64
+	var updating atomic.Bool
 	options.State = func() string {
-		if _, err := os.Stat("/tmp/gamebond-updating"); err == nil {
+		if now := time.Now().UnixNano(); now-updatingChecked.Load() > int64(250*time.Millisecond) {
+			_, err := os.Stat("/tmp/gamebond-updating")
+			updating.Store(err == nil)
+			updatingChecked.Store(now)
+		}
+		if updating.Load() {
 			return "updating"
 		}
 		// A draining exit says so, with how many flows it still carries, so clients steer new flows elsewhere.
