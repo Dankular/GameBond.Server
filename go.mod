@@ -24,3 +24,7 @@ require (
 	golang.org/x/net v0.62.0
 	gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c
 )
+
+// A trimmed copy of gVisor (only the packages we build) with one patch in
+// pkg/tcpip/stack/addressable_endpoint_state.go; see third_party/gvisor/PATCH.md.
+replace gvisor.dev/gvisor => ./third_party/gvisor
