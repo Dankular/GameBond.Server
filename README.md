@@ -13,6 +13,10 @@ The GameBond edge server: the `cmd/edge` binary, its container image, and the up
 
 ## Operations notes
 
+**Profiling an exit.** With `"pprof_addr": "127.0.0.1:6060"` (set in `fleet/fleet.json`; loopback only, and the container has no curl) run on the host: `nsenter -t $(docker inspect -f '{{.State.Pid}}' gamebond-native-server-1) -n curl -s 'http://127.0.0.1:6060/cpu?seconds=10' > cpu.prof`, then `go tool pprof -top cpu.prof`. `/allocs` is also served. The exit's per-second status JSON (`docker logs --since 2s <container> | tail -1`) carries `queues.transmit`, `transport.send` (including the `BulkHold*` counters) and per-path budget stats.
+
+**Rolling deploy without dropping the client.** Deploy the standbys first with the client running (`tools\deploy-exits.ps1 -ImageTag <sha> -KeysDir <keys> -OnlyNodes apps`, then `ionos`). To update the active exit, send SIGWINCH to the exit process (a `/proc` scan inside the container, not tini) so it announces a drain and the client moves to a ready standby in about two seconds, deploy that node, then drain the standby and send SIGCONT to bring the client back. `sw01` is a control plane, never an exit: always pass `-OnlyNodes`.
+
 Environment variables read by the edge (all optional):
 
 | Variable | Effect |
@@ -119,8 +123,15 @@ pin; the Core changelog has the detail, summarised below.
 
 ### Unreleased
 
+2026-12-19, exit throughput and CPU (Core pins in the commit subjects):
+- `91ca050` `pprof_addr`: optional loopback-only CPU and allocation profile endpoint. A profile showed 36% of exit CPU was failover state sync encoding.
+- `f78ec88` A standby no longer counts its own L2 frames as client data (it never applied failover snapshots because it thought it was serving). Continuous failover sync now carries 128 KiB of repairs per snapshot; the full 8 MiB repair cache is sent only while draining. Netcup idle CPU fell from 62% to about 41%. Standbys still reject snapshots with `restore-invalid GameBond recovery state` and `delta-base`; that restore bug is open.
+- `882c64c`, `83c9e05` CoDel removed from the exits; the `codel` key is accepted and ignored.
+- Core pins `022f78f`, `4c7a853`, `097d7e3`, `b1f877c`, `a2000b8`, `bed778e`: the bloat guard, pinned-flow spill, deeper transmit queue, small-copy exemption, pacer burst credit and hold counters described in the Core changelog. The exits run `bed778e`.
+- **`spin_window_us` is off, deliberately.** It was removed in `9494688` because the exit burned more than one of its two cores polling, re-enabled in `7b6d21f` on the theory that 1 ms epoll rounding capped the ramp, and removed again in `51873bd`: it made no measurable difference (the real cause was the pacer burst credit) and it held netcup's load average near 2.9. Do not turn it on without a measurement that shows a gain.
+- `strict_duplication`, `evidence_hold`, `policy_seed`, `repair_fast_dup`, `short_striped` and `send_batch` exist as config keys and are off by default.
+
 - Security: stateful firewall with segmentation, region and common-service rules; DNS domain/ad/content filtering; bounded flow identification; behaviour-based IDS/IPS; optional TCP/TLS HTTP/1.1 inspection with URL path rules and a configurable concurrent-session cap. TLS inspection is off by default and requires installing the server's exported CA on each device. Managed through the admin portal (`/api/security`).
-- Nothing yet.
 
 ### 2026-11-12, Core v0.1.5 to v0.1.17
 - `1df93fe` Core v0.1.17: a line is no longer declared down because BFD frames were lost while data still arrives.
