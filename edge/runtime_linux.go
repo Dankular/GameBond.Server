@@ -36,9 +36,6 @@ var provisioningControls = struct {
 // UpdateGatewayProvisioning queues an authenticated topology assignment for
 // the packet-loop actor owning sessionID. Older or repeated revisions are
 // ignored so config reloads are safe to repeat.
-// serverSpinWindow is how close to the next paced release the loop stops sleeping (the client uses the same).
-const serverSpinWindow = time.Millisecond
-
 func UpdateGatewayProvisioning(sessionID string, provisioning *bond.GatewayProvisioning) error {
 	if len(sessionID) != 32 || provisioning == nil {
 		return errors.New("provisioning update requires a session ID and assignment")
@@ -394,8 +391,17 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 	// Keep it unnegotiated until the Core release containing UDPWithOuterECN lands.
 	// The update probe drops this file just before it replaces the container, so clients can
 	// tell a planned restart from an outage.
+	// The receiver asks for the state on every announce, which is hot; a stat() each time was ~5% of the exit's CPU
+	// under load. The marker only appears just before a planned restart, so a 250 ms old answer is as good.
+	var updatingChecked atomic.Int64
+	var updating atomic.Bool
 	options.State = func() string {
-		if _, err := os.Stat("/tmp/gamebond-updating"); err == nil {
+		if now := time.Now().UnixNano(); now-updatingChecked.Load() > int64(250*time.Millisecond) {
+			_, err := os.Stat("/tmp/gamebond-updating")
+			updating.Store(err == nil)
+			updatingChecked.Store(now)
+		}
+		if updating.Load() {
 			return "updating"
 		}
 		// A draining exit says so, with how many flows it still carries, so clients steer new flows elsewhere.
@@ -406,6 +412,8 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 	}
 	// The client shows each exit's CPU, load and UDP drops next to it, so a starved host is visible.
 	options.Load = newHostLoad().Report
+	watchDrainSignals()
+	serveProfile(c.PprofAddr)
 	engine, err := bond.NewSession(key, session, options)
 	if err != nil {
 		return err
@@ -482,6 +490,7 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 	flushWrites := func() error { return nil }
 	if c.SendBatch {
 		batcher := newSendBatcher(sock)
+		batcher.gso = c.SendGSO
 		write, flushWrites = batcher.write, batcher.flush
 	}
 	provisioningUpdates := make(chan *bond.GatewayProvisioning, 1)
@@ -552,19 +561,7 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 	reportAt := next.Add(time.Second)
 	for ctx.Err() == nil {
 		now := time.Now()
-		wait := int((next.Sub(now) + time.Millisecond - 1) / time.Millisecond)
-		if wait < 0 {
-			wait = 0
-		}
-		if wait > 2 {
-			wait = 2
-		}
-		// epoll_wait takes whole milliseconds, so a paced release due in a fraction of one would wake up to a
-		// millisecond late, and every wake releases only the packets then due: that capped downloads near 20 Mbit/s
-		// in the emulation. With packets queued and the release closer than serverSpinWindow, poll without blocking.
-		if wait > 0 && next.Sub(now) < serverSpinWindow && engine.Transmit.Stats().QueuedPackets > 0 {
-			wait = 0
-		}
+		wait := pumpWaitMillis(now, next, engine.Transmit.Stats().QueuedPackets, time.Duration(c.SpinWindowUS)*time.Microsecond)
 		if err := flushWrites(); err != nil && !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.ENOBUFS) {
 			return err
 		}
@@ -707,11 +704,15 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 				dataAt = now
 			}
 			lastData = packets
-			if exitServing(servedAt, now) && !dataAt.IsZero() && now.Sub(dataAt) <= 250*time.Millisecond && !now.Before(nextStateSync) && stateSync.HasLivePeer() {
+			if exitServing(servedAt, now) && !dataAt.IsZero() && now.Sub(dataAt) <= 250*time.Millisecond && !now.Before(nextStateSync) && stateSync.WantsSnapshot() {
 				stateRevision++
 				state, snapshotErr := engine.SnapshotFailoverState(now, stateRevision)
 				if snapshotErr == nil {
-					_ = stateSync.Publish(state)
+					budget := failoverSteadyRepairBudget
+					if draining.Load() {
+						budget = failoverRepairBudget
+					}
+					_ = stateSync.PublishWithRepairBudget(state, budget)
 				}
 				nextStateSync = now.Add(100 * time.Millisecond)
 			}

@@ -6,7 +6,6 @@
     "bonding_mode": true,
     "bulk_rate_mbps": 0,
     "client_tunnel_ip": "10.77.0.2",
-    "codel": true,
     "delay_assertive": true,
     "delay_control": true,
     "direct_priority": true,
@@ -44,6 +43,10 @@
     "redundant_mode": false,
     "reorder_timeout_ms": 15,
     "role": "server",
+    "pprof_addr": "127.0.0.1:6060",
+    "send_batch": true,
+    "send_gso": true,
+    "parity_both_lines": true,
     "stripe_above_mbps": 0,
     "tun_name": "gamebond0"
   },

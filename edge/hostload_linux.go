@@ -33,6 +33,7 @@ type hostLoadReport struct {
 	RcvErr   uint64  `json:"rcv_err"` // UDP datagrams the kernel dropped for a full receive buffer (this container)
 	SndErr   uint64  `json:"snd_err"` // ... for a full send buffer
 	Up       int64   `json:"up"`      // exit process uptime, seconds
+	Drain    bool    `json:"drain,omitempty"` // this exit is about to be restarted on purpose: clients should move first
 }
 
 func newHostLoad() *hostLoad { return &hostLoad{started: time.Now()} }
@@ -154,7 +155,7 @@ func (h *hostLoad) Report() []byte {
 	}
 	rcv, snd := udpSnmp()
 	out, err := json.Marshal(hostLoadReport{CPU: round1(h.cpuPct), Proc: round1(h.procPct), Load1: load1, Cores: runtime.NumCPU(),
-		PSI: psiSome10(), MemAvail: round1(memAvailPct()), RcvErr: rcv, SndErr: snd, Up: int64(now.Sub(h.started).Seconds())})
+		PSI: psiSome10(), MemAvail: round1(memAvailPct()), RcvErr: rcv, SndErr: snd, Up: int64(now.Sub(h.started).Seconds()), Drain: draining.Load()})
 	if err != nil {
 		return nil
 	}

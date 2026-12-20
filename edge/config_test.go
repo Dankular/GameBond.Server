@@ -477,6 +477,45 @@ func TestOptionalTransportFlagsReachSessionOptions(t *testing.T) {
 
 func mustJSON(v any) []byte { b, _ := json.Marshal(v); return b }
 
+func TestSpinWindowIsRangeCheckedAndDefaultsOff(t *testing.T) {
+	decode := func(v any) (Config, error) {
+		input := configFixture()
+		if v != nil {
+			input["spin_window_us"] = v
+		}
+		c, _, _, _, err := DecodeConfig(mustJSON(input))
+		return c, err
+	}
+	if c, err := decode(nil); err != nil || c.SpinWindowUS != 0 {
+		t.Fatal("spin must default off", c.SpinWindowUS, err)
+	}
+	if c, err := decode(1000); err != nil || c.SpinWindowUS != 1000 {
+		t.Fatal("valid spin window rejected", err)
+	}
+	for _, bad := range []any{-1, 2001, "fast"} {
+		if _, err := decode(bad); err == nil {
+			t.Fatal("bad spin_window_us accepted", bad)
+		}
+	}
+}
+
+func TestStrictDuplicationReachesSessionOptionsAndDefaultsOff(t *testing.T) {
+	_, o, _, _, err := DecodeConfig(mustJSON(configFixture()))
+	if err != nil || o.StrictDuplication {
+		t.Fatal("strict_duplication must default off", err)
+	}
+	input := configFixture()
+	input["strict_duplication"] = true
+	_, o, _, _, err = DecodeConfig(mustJSON(input))
+	if err != nil || !o.StrictDuplication {
+		t.Fatal("strict_duplication not applied", err)
+	}
+	input["strict_duplication"] = "yes"
+	if _, _, _, _, err = DecodeConfig(mustJSON(input)); err == nil {
+		t.Fatal("non-boolean strict_duplication accepted")
+	}
+}
+
 func TestLanTunnelIPsAreValidatedAndPassedToTheSession(t *testing.T) {
 	decode := func(v any) ([]string, error) {
 		input := configFixture()

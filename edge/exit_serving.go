@@ -16,8 +16,9 @@ func exitServing(servedAt, now time.Time) bool {
 	return !servedAt.IsZero() && now.Sub(servedAt) <= servingWindow
 }
 
-// clientDataPackets counts what the client sent this exit: inbound IP packets plus non-control layer 2 frames.
-// Outbound packets are excluded because an idle standby emits its own multicast queries and BPDUs.
+// clientDataPackets counts what the client sent this exit: inbound IP packets plus inbound non-control layer 2 frames.
+// Outbound packets and frames are excluded because an idle standby emits its own multicast queries and BPDUs; counting
+// them made every standby think it was serving, so it refused the active exit's state and published its own.
 func clientDataPackets(s bond.SessionStats) uint64 {
-	return s.InboundPackets + (s.L2Frames - s.L2Control)
+	return s.InboundPackets + s.L2InboundData
 }

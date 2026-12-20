@@ -117,11 +117,26 @@ func closeWrite(c net.Conn) {
 	}
 }
 
-// relay copies src to dst until EOF, an error or idle time with no data.
+// relayBuffers holds the copy buffers. A flow used to allocate and zero two 32 KiB buffers up front, which was
+// measurable with many short flows (torrents open hundreds).
+var relayBuffers = sync.Pool{New: func() any { b := make([]byte, 32*1024); return &b }}
+
+// relay copies src to dst until EOF, an error or idle time with no data. The read deadline is refreshed at most
+// about once a second, not on every read, so the effective idle time is between idle-1s and idle.
 func relay(dst, src net.Conn, idle time.Duration) {
-	buf := make([]byte, 32*1024)
+	bp := relayBuffers.Get().(*[]byte)
+	defer relayBuffers.Put(bp)
+	buf := *bp
+	refresh := idle / 8
+	if refresh > time.Second {
+		refresh = time.Second
+	}
+	var armed time.Time
 	for {
-		src.SetReadDeadline(time.Now().Add(idle))
+		if now := time.Now(); now.Sub(armed) >= refresh {
+			src.SetReadDeadline(now.Add(idle))
+			armed = now
+		}
 		n, err := src.Read(buf)
 		if n > 0 {
 			if _, werr := dst.Write(buf[:n]); werr != nil {

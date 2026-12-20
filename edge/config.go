@@ -54,6 +54,7 @@ type Config struct {
 	PolicySeed        float64                     `json:"policy_seed"`        // start each line's budget at this fraction of its policy rate (0 = off)
 	RepairFastDup     bool                        `json:"repair_fast_dup"`    // repair requests and resends twice (unproven)
 	SendBatch         bool                        `json:"send_batch"`         // Linux: one sendmmsg per loop pass
+	SendGSO           bool                        `json:"send_gso"`           // Linux, with send_batch: equal-size frames to one peer go as one UDP_SEGMENT datagram
 	ShortStriped      bool                        `json:"short_striped"`      // 16-byte striped header once the client advertises it too
 	PriorityHostMax   int                         `json:"priority_host_max_packet"`
 	PathMTU           bool                        `json:"path_mtu_discovery"`
@@ -61,14 +62,20 @@ type Config struct {
 	FlowPinning       bool                        `json:"flow_pinning"`
 	StripeAbove       float64                     `json:"stripe_above_mbps"`
 	FastLaneAbove     float64                     `json:"fast_lane_above_mbps"`
-	CoDel             bool                        `json:"codel"`
-	Protection        string                      `json:"protection"` // ignored: every packet is always duplicated
-	ParityRowsMin     int                         `json:"parity_rows_min"`
-	ParityRowsMax     int                         `json:"parity_rows_max"`
-	L2                *L2Config                   `json:"l2"`
-	ExitBackbone      *backbone.Config            `json:"exit_backbone,omitempty"`
-	Provisioning      *bond.GatewayProvisioning   `json:"provisioning,omitempty"`
-	Iperf             []IperfListenerConfig       `json:"iperf,omitempty"`
+	// SpinWindowUS: while a paced backlog is queued, a release due within this many microseconds is waited for by polling
+	// instead of a 1 ms epoll sleep (0 = off, max 2000). Costs CPU only while a backlog is due.
+	SpinWindowUS int `json:"spin_window_us"`
+	// PprofAddr serves on-demand CPU/alloc profiles on a loopback address (e.g. 127.0.0.1:6060); empty = off.
+	PprofAddr       string                    `json:"pprof_addr"`
+	CoDel           bool                      `json:"codel"`      // ignored: CoDel was removed (it dropped packets the pacer had merely held); kept so old configs load
+	Protection      string                    `json:"protection"` // ignored: every packet is always duplicated
+	ParityRowsMin   int                       `json:"parity_rows_min"`
+	ParityRowsMax   int                       `json:"parity_rows_max"`
+	ParityBothLines bool                      `json:"parity_both_lines"` // parity frames also go on the line that carried the data
+	L2              *L2Config                 `json:"l2"`
+	ExitBackbone    *backbone.Config          `json:"exit_backbone,omitempty"`
+	Provisioning    *bond.GatewayProvisioning `json:"provisioning,omitempty"`
+	Iperf           []IperfListenerConfig     `json:"iperf,omitempty"`
 }
 
 // IperfListenerConfig opts a node into a private-address benchmark listener.
@@ -1285,7 +1292,7 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 	options.GamePorts = c.GamePorts
 	options.QoS = c.QoS
 	options.LossTracking, options.PathMTUDiscovery, options.FailoverReplay = c.LossTracking, c.PathMTU, c.Failover
-	options.FlowPinning, options.CoDel = c.FlowPinning, c.CoDel
+	options.FlowPinning = c.FlowPinning
 	if c.StripeAbove < 0 || c.StripeAbove > 1000 {
 		return fail(fmt.Errorf("stripe_above_mbps must be 0..1000"))
 	}
@@ -1294,10 +1301,17 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 		return fail(fmt.Errorf("fast_lane_above_mbps must be 0..1000"))
 	}
 	options.FastLaneAbove = c.FastLaneAbove
+	if c.SpinWindowUS < 0 || c.SpinWindowUS > 2000 {
+		return fail(fmt.Errorf("spin_window_us must be 0..2000"))
+	}
+	if c.PprofAddr != "" && !loopbackAddr(c.PprofAddr) {
+		return fail(fmt.Errorf("pprof_addr must be a loopback host:port"))
+	}
 	if c.ParityRowsMin < 0 || c.ParityRowsMax < 0 || c.ParityRowsMax > 3 || (c.ParityRowsMax != 0 && c.ParityRowsMin > c.ParityRowsMax) {
 		return fail(fmt.Errorf("parity_rows_min/max must satisfy 0 <= min <= max <= 3"))
 	}
 	options.ParityRowsMin, options.ParityRowsMax = c.ParityRowsMin, c.ParityRowsMax
+	options.ParityBothLines = c.ParityBothLines
 	options.DelayControl = c.DelayControl
 	options.DelayAssertive = c.DelayAssertive
 	options.LabMode = c.LabMode

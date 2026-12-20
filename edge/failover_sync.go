@@ -54,7 +54,23 @@ type failoverStateSync struct {
 	coalesced     atomic.Uint64
 	// live counts peer loops that currently hold an outbound connection; with none there is nobody to send to.
 	live atomic.Int32
+	// verdict is the latest outcome of applying a received snapshot (verdictApplied or verdictRejected); the
+	// receiver echoes it to the sender so the sender can stop encoding for a peer that cannot use the data.
+	verdict atomic.Int32
+	// skipped counts snapshots not encoded because the peer was rejecting them.
+	skipped atomic.Uint64
+	// ready counts live peers that are applying what they receive; lastWanted rate-limits probes when none are.
+	ready      atomic.Int32
+	lastWanted atomic.Int64
 }
+
+const (
+	verdictApplied  = 1
+	verdictRejected = 2
+	// A peer that rejects this many snapshots in a row gets one full probe per failoverProbeEvery instead.
+	failoverRejectLimit = 3
+	failoverProbeEvery  = 5 * time.Second
+)
 
 type peerStateRevision struct {
 	epoch    [16]byte
@@ -99,12 +115,17 @@ func startFailoverStateSync(parent context.Context, cfg *backbone.Config, key, s
 func (s *failoverStateSync) Incoming() <-chan bond.SessionFailoverState { return s.incoming }
 
 func (s *failoverStateSync) Publish(state bond.SessionFailoverState) error {
+	return s.PublishWithRepairBudget(state, failoverRepairBudget)
+}
+
+// PublishWithRepairBudget is Publish with an explicit cap on the repair payload bytes carried.
+func (s *failoverStateSync) PublishWithRepairBudget(state bond.SessionFailoverState, budget int) error {
 	if !state.Full || state.BaseRevision != 0 {
 		s.rejected.Add(1)
 		return bond.ErrRecoveryState
 	}
 	state.Epoch = s.epoch
-	state.Sender.Repairs = trimRepairsToBudget(state.Sender.Repairs, failoverRepairBudget)
+	state.Sender.Repairs = trimRepairsToBudget(state.Sender.Repairs, budget)
 	for _, out := range s.peers {
 		select {
 		case out <- state:
@@ -128,13 +149,28 @@ func (s *failoverStateSync) Publish(state bond.SessionFailoverState) error {
 // the packet loop, so the caller skips it when this is false.
 func (s *failoverStateSync) HasLivePeer() bool { return s.live.Load() > 0 }
 
-func (s *failoverStateSync) Applied() { s.applied.Add(1) }
+// WantsSnapshot reports whether taking a snapshot now is worth it: some live peer is applying them, or every live peer
+// is rejecting and a probe is due (one per failoverProbeEvery, so a peer that gets fixed is noticed).
+func (s *failoverStateSync) WantsSnapshot() bool {
+	if s.live.Load() == 0 {
+		return false
+	}
+	if s.ready.Load() > 0 {
+		return true
+	}
+	now := time.Now().UnixNano()
+	last := s.lastWanted.Load()
+	return now-last >= int64(failoverProbeEvery) && s.lastWanted.CompareAndSwap(last, now)
+}
 
-func (s *failoverStateSync) Rejected() { s.rejected.Add(1) }
+func (s *failoverStateSync) Applied() { s.applied.Add(1); s.verdict.Store(verdictApplied) }
+
+func (s *failoverStateSync) Rejected() { s.rejected.Add(1); s.verdict.Store(verdictRejected) }
 
 // RejectedFor counts a refused snapshot under the reason it was refused, so the stats say why a standby is cold.
 func (s *failoverStateSync) RejectedFor(reason string) {
 	s.rejected.Add(1)
+	s.verdict.Store(verdictRejected)
 	s.mu.Lock()
 	if s.rejectReasons == nil {
 		s.rejectReasons = map[string]uint64{}
@@ -157,7 +193,7 @@ func (s *failoverStateSync) Stats() map[string]any {
 		"state": "running", "peer_count": len(s.peers), "connected_peers": connected,
 		"snapshots_sent": s.sent.Load(), "payload_bytes_sent": s.sentBytes.Load(),
 		"snapshots_received": s.received.Load(), "snapshots_applied": s.applied.Load(),
-		"snapshots_rejected": s.rejected.Load(), "queued_snapshots_coalesced": s.coalesced.Load(), "reject_reasons": reasons,
+		"snapshots_rejected": s.rejected.Load(), "snapshots_skipped_peer_rejecting": s.skipped.Load(), "queued_snapshots_coalesced": s.coalesced.Load(), "reject_reasons": reasons,
 	}
 }
 
@@ -177,14 +213,55 @@ func (s *failoverStateSync) peerLoop(addr netip.Addr, updates <-chan bond.Sessio
 		}
 		s.live.Add(1)
 		var baseline *bond.SessionFailoverState
-		var lastFull time.Time
+		var lastFull, lastProbe time.Time
+		// ready is false once the peer has rejected failoverRejectLimit snapshots in a row. A peer that never
+		// answers (an older build) stays ready.
+		var ready, counted atomic.Bool
+		mark := func(v bool) {
+			if counted.Swap(v) != v {
+				if v {
+					s.ready.Add(1)
+				} else {
+					s.ready.Add(-1)
+				}
+			}
+		}
+		ready.Store(true)
+		mark(true)
+		go func(c net.Conn) {
+			var b [1]byte
+			rejects := 0
+			for {
+				if _, err := io.ReadFull(c, b[:]); err != nil {
+					return
+				}
+				if b[0] == verdictApplied {
+					rejects = 0
+					ready.Store(true)
+					mark(true)
+				} else if rejects++; rejects >= failoverRejectLimit {
+					ready.Store(false)
+					mark(false)
+				}
+			}
+		}(conn)
 		for {
 			select {
 			case <-s.ctx.Done():
 				s.live.Add(-1)
+				mark(false)
 				conn.Close()
 				return
 			case current := <-updates:
+				if !ready.Load() {
+					// a second under the publish interval, so a due probe is never skipped by timing jitter
+					if time.Since(lastProbe) < failoverProbeEvery-time.Second {
+						s.skipped.Add(1)
+						continue
+					}
+					lastProbe = time.Now()
+					baseline = nil // a peer that cannot apply needs a full snapshot, not a delta
+				}
 				state := current
 				full := baseline == nil || time.Since(lastFull) >= failoverFullResync
 				if !full {
@@ -205,6 +282,7 @@ func (s *failoverStateSync) peerLoop(addr netip.Addr, updates <-chan bond.Sessio
 				_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 				if err := writeAll(conn, frame); err != nil {
 					s.live.Add(-1)
+					mark(false)
 					conn.Close()
 					goto reconnect
 				}
@@ -342,6 +420,11 @@ func (s *failoverStateSync) receiveLoop(conn net.Conn, addr netip.Addr) {
 		case s.incoming <- state:
 		case <-s.ctx.Done():
 			return
+		}
+		// Echo the outcome of the previous snapshot (applying happens on the packet loop, after this returns).
+		if v := s.verdict.Load(); v != 0 {
+			_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+			_, _ = conn.Write([]byte{byte(v)})
 		}
 	}
 }
