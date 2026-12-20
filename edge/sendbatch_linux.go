@@ -28,13 +28,17 @@ type sendBatcher struct {
 	gsoOff   bool // set when the kernel refused a GSO send; flush falls back to one datagram per frame for good
 	gsoSent  int  // frames sent inside groups of two or more (stats)
 	gsoCalls int  // groups sent
+	gsoErr   error // errno of the last group the kernel refused (diagnostics)
+	dropped  int   // datagrams the kernel refused for a reason that concerns only that datagram
+	sizeCap  int   // frames at least this long are never grouped: the kernel refused one of that size on its own
+	maxBytes int  // largest GSO group in bytes (0 means gsoMaxBytes); a test sets it too high to force a refusal
 	cmsg     [sendBatchMax][gsoCmsgSpace]byte
 }
 
 const (
 	gsoCmsgSpace = 24    // CMSG_SPACE(2) on 64-bit Linux
 	gsoMaxSegs   = 40    // below the kernel's UDP_MAX_SEGMENTS (64)
-	gsoMaxBytes  = 60000 // below the 65507-byte UDP payload limit
+	gsoMaxBytes  = 60000 // below the 65507-byte UDP payload limit; the batcher's maxBytes starts here
 )
 
 func newSendBatcher(sock int) *sendBatcher { return &sendBatcher{sock: sock} }
@@ -94,8 +98,8 @@ func (b *sendBatcher) flushPlain(n int) error {
 		r, _, e := syscall.Syscall6(unix.SYS_SENDMMSG, uintptr(b.sock), uintptr(unsafe.Pointer(&b.msgs[start])), uintptr(n-start), uintptr(unix.MSG_DONTWAIT), 0, 0)
 		sent := int(r)
 		if e != 0 {
-			if first == nil {
-				first = e
+			if err := b.datagramError(e); first == nil {
+				first = err
 			}
 			sent = 1 // drop the datagram the kernel refused and carry on
 		}
@@ -146,14 +150,18 @@ func (b *sendBatcher) flushGSO(n int) error {
 		firstFrame := order[p]
 		size := len(b.frames[firstFrame])
 		count, bytes := 1, size
-		if size > 0 && size <= 0xFFFF {
+		limit := b.maxBytes
+		if limit == 0 {
+			limit = gsoMaxBytes
+		}
+		if size > 0 && size <= 0xFFFF && (b.sizeCap == 0 || size < b.sizeCap) {
 			for p+count < n && count < gsoMaxSegs {
 				next := order[p+count]
 				if b.names[next] != b.names[firstFrame] {
 					break
 				}
 				l := len(b.frames[next])
-				if l == 0 || l > size || bytes+l > gsoMaxBytes {
+				if l == 0 || l > size || bytes+l > limit {
 					break
 				}
 				count++
@@ -216,11 +224,12 @@ func (b *sendBatcher) flushGSO(n int) error {
 		// frames it must and not the whole group; a kernel that does not know UDP_SEGMENT turns GSO off for good.
 		g := groups[start]
 		if g.count > 1 {
+			b.gsoErr = e
 			kernelRefusesGSO := e == unix.EINVAL || e == unix.EIO || e == unix.ENOPROTOOPT || e == unix.EOPNOTSUPP
 			anyAccepted := false
-			if !kernelRefusesGSO && first == nil {
-				first = e
-			}
+			// The group's own error is not reported: its frames are resent one by one below, and only a frame that
+			// is refused then counts (as it would have unbatched). A group is also refused with EMSGSIZE when its
+			// segment size plus headers exceeds the route's path MTU; then the frame is too big on its own too.
 			for c := 0; c < g.count; c++ {
 				var one unix.Mmsghdr
 				one.Hdr.Iov = &b.iov[g.first+c]
@@ -230,8 +239,13 @@ func (b *sendBatcher) flushGSO(n int) error {
 				_, _, e2 := syscall.Syscall6(unix.SYS_SENDMMSG, uintptr(b.sock), uintptr(unsafe.Pointer(&one)), 1, uintptr(unix.MSG_DONTWAIT), 0, 0)
 				if e2 == 0 {
 					anyAccepted = true
-				} else if first == nil {
-					first = e2
+				} else {
+					if e2 == unix.EMSGSIZE && c == 0 && (b.sizeCap == 0 || g.size < b.sizeCap) {
+						b.sizeCap = g.size // too big alone: stop grouping frames this long, they would only fail again
+					}
+					if err := b.datagramError(e2); first == nil {
+						first = err
+					}
 				}
 			}
 			// GSO is switched off only when the same frames went through one at a time: a refused destination
@@ -239,10 +253,23 @@ func (b *sendBatcher) flushGSO(n int) error {
 			if kernelRefusesGSO && anyAccepted {
 				b.gsoOff = true
 			}
-		} else if first == nil {
-			first = e
+		} else if err := b.datagramError(e); first == nil {
+			first = err
 		}
 		start++
 	}
 	return first
+}
+
+// datagramError returns nil, and counts the datagram as dropped, for errors that say something about one datagram
+// or the path and nothing about the socket: it was too big for the route, the buffer was full, an ICMP error was
+// reported. Unbatched, each of those costs only the packet; a batch must not turn them into a fatal flush error.
+func (b *sendBatcher) datagramError(e unix.Errno) error {
+	switch e {
+	case unix.EAGAIN, unix.ENOBUFS, unix.ENOMEM, unix.EMSGSIZE, unix.ECONNREFUSED, unix.ECONNRESET,
+		unix.EHOSTUNREACH, unix.ENETUNREACH, unix.ENETDOWN, unix.EPERM:
+		b.dropped++
+		return nil
+	}
+	return e
 }

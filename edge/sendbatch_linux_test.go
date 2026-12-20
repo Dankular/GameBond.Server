@@ -166,3 +166,130 @@ func TestSendBatcherGSORefusedDestinationDoesNotCrashOrDisableGSO(t *testing.T) 
 		}
 	}
 }
+
+// The kernel refusing a whole group (EMSGSIZE for a super-datagram over 64 KiB) must cost nothing: every frame is
+// resent on its own, flush reports no error (the engine treats one as fatal: 2026-12-20 03:58 "segment session
+// stopped: message too long"), and GSO stays on: the kernel can do it, this group was just too big.
+func TestSendBatcherGSOOversizeGroupIsResentFrameByFrameWithoutError(t *testing.T) {
+	rx, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+	tx, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	raw, _ := tx.SyscallConn()
+	var fd int
+	raw.Control(func(f uintptr) { fd = int(f) })
+	_ = unix.SetNonblock(fd, true)
+	b := newSendBatcher(fd)
+	b.gso = true
+	b.maxBytes = 1 << 20 // far over what the kernel takes
+	dst := rx.LocalAddr().(*net.UDPAddr).AddrPort()
+	var want [][]byte
+	for i := 0; i < 60; i++ {
+		f := bytes.Repeat([]byte{byte(i)}, 1400)
+		want = append(want, f)
+		b.write(bond.Datagram{Endpoint: dst, Frame: f})
+	}
+	if err := b.flush(); err != nil {
+		t.Fatalf("a recovered group must not be reported as an error: %v", err)
+	}
+	if b.gsoOff {
+		t.Fatal("an oversized group is not a reason to give up GSO")
+	}
+	buf := make([]byte, 2000)
+	_ = rx.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for i, w := range want {
+		n, _, err := rx.ReadFromUDPAddrPort(buf)
+		if err != nil || !bytes.Equal(buf[:n], w) {
+			t.Fatalf("frame %d lost or changed (%v)", i, err)
+		}
+	}
+}
+
+// Reproduces the exit's socket (64 KiB send buffer, no IP fragmentation) so the kernel's real limits show up.
+// Run with the loopback MTU lowered to 1500 so the route has a path MTU like a real link.
+func TestSendBatcherGSOOnTheExitSocketOptions(t *testing.T) {
+	rx, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+	tx, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	raw, _ := tx.SyscallConn()
+	var fd int
+	raw.Control(func(f uintptr) { fd = int(f) })
+	_ = unix.SetNonblock(fd, true)
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 65536); err != nil {
+		t.Fatal(err)
+	}
+	if err := configurePathMTUDiscoverySocket(fd, true); err != nil {
+		t.Fatal(err)
+	}
+	dst := rx.LocalAddr().(*net.UDPAddr).AddrPort()
+	for _, size := range []int{600, 1200, 1394, 1400, 1450, 1472, 1500} {
+		for _, count := range []int{2, 8, 20, 40} {
+			b := newSendBatcher(fd)
+			b.gso = true
+			for i := 0; i < count; i++ {
+				b.write(bond.Datagram{Endpoint: dst, Frame: bytes.Repeat([]byte{byte(i)}, size)})
+			}
+			err := b.flush()
+			t.Logf("size %4d x %2d: flush err=%v group err=%v gsoCalls=%d off=%v", size, count, err, b.gsoErr, b.gsoCalls, b.gsoOff)
+		}
+	}
+}
+
+// A frame the kernel will not send (here: over 64 KiB, so EMSGSIZE; on a real link: over the path MTU) costs that
+// frame only, as it does unbatched. It must not be a flush error, which ends the exit's engine loop.
+func TestSendBatcherDropsAnOversizedFrameWithoutAFatalError(t *testing.T) {
+	for _, gso := range []bool{false, true} {
+		rx, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := tx.SyscallConn()
+		var fd int
+		raw.Control(func(f uintptr) { fd = int(f) })
+		_ = unix.SetNonblock(fd, true)
+		b := newSendBatcher(fd)
+		b.gso = gso
+		dst := rx.LocalAddr().(*net.UDPAddr).AddrPort()
+		good := func(i int) []byte { return bytes.Repeat([]byte{byte(i)}, 1200) }
+		for i := 0; i < 3; i++ {
+			b.write(bond.Datagram{Endpoint: dst, Frame: good(i)})
+		}
+		b.write(bond.Datagram{Endpoint: dst, Frame: make([]byte, 70000)})
+		for i := 3; i < 6; i++ {
+			b.write(bond.Datagram{Endpoint: dst, Frame: good(i)})
+		}
+		if err := b.flush(); err != nil {
+			t.Fatalf("gso=%v: an oversized frame must not be a flush error: %v", gso, err)
+		}
+		if b.dropped != 1 {
+			t.Fatalf("gso=%v: dropped=%d, want 1", gso, b.dropped)
+		}
+		buf := make([]byte, 2000)
+		_ = rx.SetReadDeadline(time.Now().Add(2 * time.Second))
+		for i := 0; i < 6; i++ {
+			n, _, err := rx.ReadFromUDPAddrPort(buf)
+			if err != nil || !bytes.Equal(buf[:n], good(i)) {
+				t.Fatalf("gso=%v: frame %d lost or changed (%v)", gso, i, err)
+			}
+		}
+		rx.Close()
+		tx.Close()
+	}
+}
