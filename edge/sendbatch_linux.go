@@ -195,15 +195,19 @@ func (b *sendBatcher) flushGSO(n int) error {
 	var first error
 	for start := 0; start < ng; {
 		r, _, e := syscall.Syscall6(unix.SYS_SENDMMSG, uintptr(b.sock), uintptr(unsafe.Pointer(&b.msgs[start])), uintptr(ng-start), uintptr(unix.MSG_DONTWAIT), 0, 0)
-		for g := start; g < start+int(r) && g < ng; g++ { // account the groups the kernel accepted
+		sent := int(r)
+		if e != 0 {
+			sent = 0 // a failed call returns -1 in r; sendmmsg fails only when the first message is refused
+		}
+		for g := start; g < start+sent && g < ng; g++ { // account the groups the kernel accepted
 			if groups[g].count > 1 {
 				b.gsoCalls++
 				b.gsoSent += groups[g].count
 			}
 		}
-		start += int(r)
+		start += sent
 		if e == 0 {
-			if r == 0 {
+			if sent == 0 {
 				start++
 			}
 			continue
@@ -212,9 +216,9 @@ func (b *sendBatcher) flushGSO(n int) error {
 		// frames it must and not the whole group; a kernel that does not know UDP_SEGMENT turns GSO off for good.
 		g := groups[start]
 		if g.count > 1 {
-			if e == unix.EINVAL || e == unix.EIO || e == unix.ENOPROTOOPT || e == unix.EOPNOTSUPP {
-				b.gsoOff = true
-			} else if first == nil {
+			kernelRefusesGSO := e == unix.EINVAL || e == unix.EIO || e == unix.ENOPROTOOPT || e == unix.EOPNOTSUPP
+			anyAccepted := false
+			if !kernelRefusesGSO && first == nil {
 				first = e
 			}
 			for c := 0; c < g.count; c++ {
@@ -224,9 +228,16 @@ func (b *sendBatcher) flushGSO(n int) error {
 				one.Hdr.Name = b.msgs[start].Hdr.Name
 				one.Hdr.Namelen = unix.SizeofSockaddrInet4
 				_, _, e2 := syscall.Syscall6(unix.SYS_SENDMMSG, uintptr(b.sock), uintptr(unsafe.Pointer(&one)), 1, uintptr(unix.MSG_DONTWAIT), 0, 0)
-				if e2 != 0 && first == nil {
+				if e2 == 0 {
+					anyAccepted = true
+				} else if first == nil {
 					first = e2
 				}
+			}
+			// GSO is switched off only when the same frames went through one at a time: a refused destination
+			// (port 0, say) fails both ways and says nothing about the kernel.
+			if kernelRefusesGSO && anyAccepted {
+				b.gsoOff = true
 			}
 		} else if first == nil {
 			first = e

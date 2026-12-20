@@ -120,3 +120,49 @@ func TestSendBatcherGSOKeepsEveryFrameInPerDestinationOrder(t *testing.T) {
 	}
 	t.Logf("%d frames in %d GSO groups", b.gsoSent, b.gsoCalls)
 }
+
+// A destination the kernel refuses (port 0) must not crash the batcher, must not cost the other destination a
+// frame, and must not switch GSO off: the 2026-12-20 03:45 exit crash was an index of -1 on exactly this path.
+func TestSendBatcherGSORefusedDestinationDoesNotCrashOrDisableGSO(t *testing.T) {
+	rx, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+	tx, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	raw, _ := tx.SyscallConn()
+	var fd int
+	raw.Control(func(f uintptr) { fd = int(f) })
+	_ = unix.SetNonblock(fd, true)
+	b := newSendBatcher(fd)
+	b.gso = true
+	good := rx.LocalAddr().(*net.UDPAddr).AddrPort()
+	bad := netip.MustParseAddrPort("127.0.0.1:0")
+	var want [][]byte
+	for round := 0; round < 4; round++ {
+		for i := 0; i < 12; i++ {
+			f := bytes.Repeat([]byte{byte(round*16 + i)}, 1200)
+			want = append(want, f)
+			b.write(bond.Datagram{Endpoint: good, Frame: f})
+			b.write(bond.Datagram{Endpoint: bad, Frame: f})
+		}
+		if err := b.flush(); err == nil {
+			t.Fatal("the refused destination should be reported")
+		}
+	}
+	if b.gsoOff {
+		t.Fatal("a refused destination switched GSO off")
+	}
+	buf := make([]byte, 2000)
+	_ = rx.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for i, w := range want {
+		n, _, err := rx.ReadFromUDPAddrPort(buf)
+		if err != nil || !bytes.Equal(buf[:n], w) {
+			t.Fatalf("frame %d lost or changed (%v)", i, err)
+		}
+	}
+}
