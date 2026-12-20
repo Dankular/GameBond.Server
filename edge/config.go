@@ -64,17 +64,18 @@ type Config struct {
 	FastLaneAbove     float64                     `json:"fast_lane_above_mbps"`
 	// SpinWindowUS: while a paced backlog is queued, a release due within this many microseconds is waited for by polling
 	// instead of a 1 ms epoll sleep (0 = off, max 2000). Costs CPU only while a backlog is due.
-	SpinWindowUS  int                       `json:"spin_window_us"`
+	SpinWindowUS int `json:"spin_window_us"`
 	// PprofAddr serves on-demand CPU/alloc profiles on a loopback address (e.g. 127.0.0.1:6060); empty = off.
-	PprofAddr string `json:"pprof_addr"`
-	CoDel         bool                      `json:"codel"` // ignored: CoDel was removed (it dropped packets the pacer had merely held); kept so old configs load
-	Protection    string                    `json:"protection"` // ignored: every packet is always duplicated
-	ParityRowsMin int                       `json:"parity_rows_min"`
-	ParityRowsMax int                       `json:"parity_rows_max"`
-	L2            *L2Config                 `json:"l2"`
-	ExitBackbone  *backbone.Config          `json:"exit_backbone,omitempty"`
-	Provisioning  *bond.GatewayProvisioning `json:"provisioning,omitempty"`
-	Iperf         []IperfListenerConfig     `json:"iperf,omitempty"`
+	PprofAddr       string                    `json:"pprof_addr"`
+	CoDel           bool                      `json:"codel"`      // ignored: CoDel was removed (it dropped packets the pacer had merely held); kept so old configs load
+	Protection      string                    `json:"protection"` // ignored: every packet is always duplicated
+	ParityRowsMin   int                       `json:"parity_rows_min"`
+	ParityRowsMax   int                       `json:"parity_rows_max"`
+	ParityBothLines bool                      `json:"parity_both_lines"` // parity frames also go on the line that carried the data
+	L2              *L2Config                 `json:"l2"`
+	ExitBackbone    *backbone.Config          `json:"exit_backbone,omitempty"`
+	Provisioning    *bond.GatewayProvisioning `json:"provisioning,omitempty"`
+	Iperf           []IperfListenerConfig     `json:"iperf,omitempty"`
 }
 
 // IperfListenerConfig opts a node into a private-address benchmark listener.
@@ -1310,6 +1311,7 @@ func DecodeConfig(data []byte) (Config, bond.SessionOptions, netip.AddrPort, []b
 		return fail(fmt.Errorf("parity_rows_min/max must satisfy 0 <= min <= max <= 3"))
 	}
 	options.ParityRowsMin, options.ParityRowsMax = c.ParityRowsMin, c.ParityRowsMax
+	options.ParityBothLines = c.ParityBothLines
 	options.DelayControl = c.DelayControl
 	options.DelayAssertive = c.DelayAssertive
 	options.LabMode = c.LabMode
