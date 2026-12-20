@@ -20,7 +20,22 @@ type sendBatcher struct {
 	msgs   [sendBatchMax]unix.Mmsghdr
 	iov    [sendBatchMax]unix.Iovec
 	names  [sendBatchMax]unix.RawSockaddrInet4
+
+	// gso lets flush coalesce equal-size frames for one destination into a single UDP_SEGMENT datagram: the kernel
+	// cuts it back into separate datagrams, so the receiver sees exactly the frames that were queued, but the
+	// per-packet kernel work (routing, qdisc, netfilter) is paid once per group.
+	gso      bool
+	gsoOff   bool // set when the kernel refused a GSO send; flush falls back to one datagram per frame for good
+	gsoSent  int  // frames sent inside groups of two or more (stats)
+	gsoCalls int  // groups sent
+	cmsg     [sendBatchMax][gsoCmsgSpace]byte
 }
+
+const (
+	gsoCmsgSpace = 24    // CMSG_SPACE(2) on 64-bit Linux
+	gsoMaxSegs   = 40    // below the kernel's UDP_MAX_SEGMENTS (64)
+	gsoMaxBytes  = 60000 // below the 65507-byte UDP payload limit
+)
 
 func newSendBatcher(sock int) *sendBatcher { return &sendBatcher{sock: sock} }
 
@@ -46,6 +61,21 @@ func (b *sendBatcher) flush() error {
 	if n == 0 {
 		return nil
 	}
+	var first error
+	if b.gso && !b.gsoOff && n > 1 {
+		first = b.flushGSO(n)
+	} else {
+		first = b.flushPlain(n)
+	}
+	for i := range b.frames {
+		b.frames[i] = nil
+	}
+	b.frames = b.frames[:0]
+	return first
+}
+
+// flushPlain sends frame i as its own datagram, in queue order.
+func (b *sendBatcher) flushPlain(n int) error {
 	for i := 0; i < n; i++ {
 		f := b.frames[i]
 		b.iov[i].Base = nil
@@ -74,9 +104,134 @@ func (b *sendBatcher) flush() error {
 		}
 		start += sent
 	}
-	for i := range b.frames {
-		b.frames[i] = nil
+	return first
+}
+
+type gsoGroup struct{ msg, first, count, size int }
+
+// flushGSO groups the queued frames by destination (in order of first appearance, each destination's frames in queue
+// order) and, within a destination, merges runs of equal-size frames, optionally ended by one shorter frame, into one
+// UDP_SEGMENT message. Frames to different destinations are independent paths, so sending them destination by
+// destination changes no ordering the receiver could rely on.
+func (b *sendBatcher) flushGSO(n int) error {
+	// order lists frame indexes grouped by destination; dests holds the first frame of each distinct destination.
+	var order, dests [sendBatchMax]int
+	nd, k := 0, 0
+	for i := 0; i < n; i++ {
+		seen := false
+		for j := 0; j < nd; j++ {
+			if b.names[dests[j]] == b.names[i] {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			dests[nd] = i
+			nd++
+		}
 	}
-	b.frames = b.frames[:0]
+	for j := 0; j < nd; j++ {
+		for i := 0; i < n; i++ {
+			if b.names[dests[j]] == b.names[i] {
+				order[k] = i
+				k++
+			}
+		}
+	}
+	// Build the messages. iov entries are laid out in sending order so a group's frames are adjacent; iov[p+c]
+	// belongs to frame order[p+c].
+	var groups [sendBatchMax]gsoGroup
+	ng := 0
+	for p := 0; p < n; {
+		firstFrame := order[p]
+		size := len(b.frames[firstFrame])
+		count, bytes := 1, size
+		if size > 0 && size <= 0xFFFF {
+			for p+count < n && count < gsoMaxSegs {
+				next := order[p+count]
+				if b.names[next] != b.names[firstFrame] {
+					break
+				}
+				l := len(b.frames[next])
+				if l == 0 || l > size || bytes+l > gsoMaxBytes {
+					break
+				}
+				count++
+				bytes += l
+				if l < size { // a shorter frame can only be the last segment
+					break
+				}
+			}
+		}
+		for c := 0; c < count; c++ {
+			f := b.frames[order[p+c]]
+			b.iov[p+c].Base = nil
+			if len(f) > 0 {
+				b.iov[p+c].Base = &f[0]
+			}
+			b.iov[p+c].SetLen(len(f))
+		}
+		m := &b.msgs[ng]
+		*m = unix.Mmsghdr{}
+		m.Hdr.Iov = &b.iov[p]
+		m.Hdr.Iovlen = uint64(count)
+		m.Hdr.Name = (*byte)(unsafe.Pointer(&b.names[firstFrame]))
+		m.Hdr.Namelen = unix.SizeofSockaddrInet4
+		if count > 1 {
+			cm := &b.cmsg[ng]
+			*cm = [gsoCmsgSpace]byte{}
+			h := (*unix.Cmsghdr)(unsafe.Pointer(&cm[0]))
+			h.Level = unix.SOL_UDP
+			h.Type = unix.UDP_SEGMENT
+			h.SetLen(unix.CmsgLen(2))
+			*(*uint16)(unsafe.Pointer(&cm[unix.CmsgLen(0)])) = uint16(size)
+			m.Hdr.Control = &cm[0]
+			m.Hdr.SetControllen(gsoCmsgSpace)
+		}
+		groups[ng] = gsoGroup{msg: ng, first: p, count: count, size: size}
+		ng++
+		p += count
+	}
+	var first error
+	for start := 0; start < ng; {
+		r, _, e := syscall.Syscall6(unix.SYS_SENDMMSG, uintptr(b.sock), uintptr(unsafe.Pointer(&b.msgs[start])), uintptr(ng-start), uintptr(unix.MSG_DONTWAIT), 0, 0)
+		for g := start; g < start+int(r) && g < ng; g++ { // account the groups the kernel accepted
+			if groups[g].count > 1 {
+				b.gsoCalls++
+				b.gsoSent += groups[g].count
+			}
+		}
+		start += int(r)
+		if e == 0 {
+			if r == 0 {
+				start++
+			}
+			continue
+		}
+		// The message at start was refused. A group is retried frame by frame, so a full socket buffer costs the
+		// frames it must and not the whole group; a kernel that does not know UDP_SEGMENT turns GSO off for good.
+		g := groups[start]
+		if g.count > 1 {
+			if e == unix.EINVAL || e == unix.EIO || e == unix.ENOPROTOOPT || e == unix.EOPNOTSUPP {
+				b.gsoOff = true
+			} else if first == nil {
+				first = e
+			}
+			for c := 0; c < g.count; c++ {
+				var one unix.Mmsghdr
+				one.Hdr.Iov = &b.iov[g.first+c]
+				one.Hdr.Iovlen = 1
+				one.Hdr.Name = b.msgs[start].Hdr.Name
+				one.Hdr.Namelen = unix.SizeofSockaddrInet4
+				_, _, e2 := syscall.Syscall6(unix.SYS_SENDMMSG, uintptr(b.sock), uintptr(unsafe.Pointer(&one)), 1, uintptr(unix.MSG_DONTWAIT), 0, 0)
+				if e2 != 0 && first == nil {
+					first = e2
+				}
+			}
+		} else if first == nil {
+			first = e
+		}
+		start++
+	}
 	return first
 }

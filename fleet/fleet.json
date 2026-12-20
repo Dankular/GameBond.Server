@@ -45,6 +45,7 @@
     "role": "server",
     "pprof_addr": "127.0.0.1:6060",
     "send_batch": true,
+    "send_gso": true,
     "stripe_above_mbps": 0,
     "tun_name": "gamebond0"
   },

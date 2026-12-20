@@ -54,6 +54,7 @@ type Config struct {
 	PolicySeed        float64                     `json:"policy_seed"`        // start each line's budget at this fraction of its policy rate (0 = off)
 	RepairFastDup     bool                        `json:"repair_fast_dup"`    // repair requests and resends twice (unproven)
 	SendBatch         bool                        `json:"send_batch"`         // Linux: one sendmmsg per loop pass
+	SendGSO           bool                        `json:"send_gso"`           // Linux, with send_batch: equal-size frames to one peer go as one UDP_SEGMENT datagram
 	ShortStriped      bool                        `json:"short_striped"`      // 16-byte striped header once the client advertises it too
 	PriorityHostMax   int                         `json:"priority_host_max_packet"`
 	PathMTU           bool                        `json:"path_mtu_discovery"`

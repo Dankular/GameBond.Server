@@ -490,6 +490,7 @@ func run(ctx context.Context, c Config, options bond.SessionOptions, address net
 	flushWrites := func() error { return nil }
 	if c.SendBatch {
 		batcher := newSendBatcher(sock)
+		batcher.gso = c.SendGSO
 		write, flushWrites = batcher.write, batcher.flush
 	}
 	provisioningUpdates := make(chan *bond.GatewayProvisioning, 1)
