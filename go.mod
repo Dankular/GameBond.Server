@@ -20,7 +20,7 @@ require (
 )
 
 require (
-	github.com/Dankular/GameBond.Core v0.1.43-0.20261220163239-70cbb612a8c4
+	github.com/Dankular/GameBond.Core v0.1.43-0.20261222015211-a34f726b4b7a
 	golang.org/x/net v0.62.0
 	gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c
 )
