@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -387,6 +388,25 @@ func refreshDHCPSourceGuardBindings(fabric *SegmentFabric, gateways []*l2Edge) e
 
 func run(ctx context.Context, c Config, options bond.SessionOptions, address netip.AddrPort, session, key []byte, output io.Writer, fabric *SegmentFabric, observers ...func(map[string]any)) error {
 	options.Version = buildinfo.Commit
+	// Line transitions and process stalls go to the exit's log, so its side of a session can be read when a client reports an
+	// outage. A channel and a goroutine keep a slow log pipe off the packet loop; a full channel drops the line.
+	lines := make(chan string, 256)
+	go func() {
+		for {
+			select {
+			case l := <-lines:
+				log.Print(l)
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	options.LineLog = func(l string) {
+		select {
+		case lines <- l:
+		default:
+		}
+	}
 	// ECN decapsulation is unavailable in the published Core dependency yet.
 	// Keep it unnegotiated until the Core release containing UDPWithOuterECN lands.
 	// The update probe drops this file just before it replaces the container, so clients can
